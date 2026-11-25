@@ -281,7 +281,7 @@ export async function exportProposalPDF(settings: ProposalSettings, data: Propos
 
   const enabledOpenings: string[] = [];
   if (specs.hasWalls !== false) {
-    if (specs.hasProfileGate !== false) enabledOpenings.push('Profile Gate');
+    if (specs.hasProfileGate !== false) enabledOpenings.push('Rolling Shutter');
     if (specs.hasWindows !== false) enabledOpenings.push('Windows');
     if (specs.hasLouvers !== false) enabledOpenings.push('Louvers');
   }

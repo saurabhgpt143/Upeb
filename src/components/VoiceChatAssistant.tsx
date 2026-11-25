@@ -32,6 +32,10 @@ interface VoiceChatAssistantProps {
   setVisualizerTab: (tab: any) => void;
   projectNotes: string;
   setProjectNotes: (notes: string) => void;
+  autoHidden?: boolean;
+  hiddenCompletely?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  onHoverChange?: (hovering: boolean) => void;
 }
 
 interface Message {
@@ -153,9 +157,17 @@ export default function VoiceChatAssistant({
   visualizerTab,
   setVisualizerTab,
   projectNotes,
-  setProjectNotes
+  setProjectNotes,
+  autoHidden = false,
+  hiddenCompletely = false,
+  onOpenChange,
+  onHoverChange,
 }: VoiceChatAssistantProps) {
   const [isOpen, setIsOpen] = useState(false);
+
+  useEffect(() => {
+    onOpenChange?.(isOpen);
+  }, [isOpen, onOpenChange]);
   const [messages, setMessages] = useState<Message[]>([
     {
       id: "welcome",
@@ -627,10 +639,20 @@ export default function VoiceChatAssistant({
     }
   };
 
+  if (hiddenCompletely) return null;
+
   return (
     <>
       {/* Floating launcher Button */}
-      <div className="fixed bottom-24 right-6 z-50 flex flex-col items-end gap-3">
+      <div
+        onMouseEnter={() => onHoverChange?.(true)}
+        onMouseLeave={() => onHoverChange?.(false)}
+        className={`fixed bottom-24 right-6 z-50 flex flex-col items-end gap-3 transition-all duration-300 ease-out ${
+          autoHidden && !isOpen
+            ? 'translate-x-[150%] opacity-0 pointer-events-none'
+            : 'translate-x-0 opacity-100 pointer-events-auto'
+        }`}
+      >
         <AnimatePresence>
           {isOpen && (
             <motion.div 

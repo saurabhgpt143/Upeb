@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback, createContext, useContext } from 'react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip, Legend, BarChart, Bar, XAxis, YAxis, CartesianGrid, LineChart, Line } from 'recharts';
 import { Canvas, useThree, useFrame } from '@react-three/fiber';
 import { OrbitControls, Text, Bounds, useBounds } from '@react-three/drei';
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   Building,
   Ruler,
@@ -76,6 +76,15 @@ import {
   Save,
   FolderOpen,
   Trash2,
+  Lock,
+  Unlock,
+  Info,
+  Check,
+  FileCode,
+  Video,
+  Glasses,
+  Scan,
+  Gamepad2,
 } from 'lucide-react';
 import {
   auth,
@@ -93,6 +102,7 @@ import { ProfileDiagram } from './components/ProfileDiagram';
 import { ProfileSheetWaterSimulator } from './components/ProfileSheetWaterSimulator';
 import { StructuralLoadOptimizer } from './components/StructuralLoadOptimizer';
 import { InstallPWA } from './components/InstallPWA';
+import { PlotLayoutPlanner, IrregularShedConfig } from './components/PlotLayoutPlanner';
 import VoiceChatAssistant from './components/VoiceChatAssistant';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -104,6 +114,31 @@ import {
   DEFAULT_PROPOSAL_SETTINGS,
   ProposalComputedData,
 } from './utils/proposalPdf';
+import { generateStandalone3DHtml } from './utils/export3DHtml';
+import { record360TurntableVideo } from './utils/record3DVideo';
+import {
+  ViewerMode,
+  VRWaypointId,
+  ARTransformState,
+  VRMoveState,
+  WebXRSupportInfo,
+  detectWebXRSupport,
+  launchWebXRSession,
+  Gamepad3DController,
+  ARSceneController,
+  VRSceneEnvironment,
+  VRWalkthroughController,
+  StereoVRRenderer,
+  ARCameraBackdrop,
+  ArOverlayHud,
+  VrOverlayHud,
+} from './components/ArVrSupport';
+import { useGamepadStatus } from './utils/gamepadController';
+import {
+  dispatchImmersiveMode,
+  useAutoHideFloatingBubbles,
+  AutoHideWhatsAppBubble,
+} from './components/AutoHideWhatsAppDock';
 
 type Phase = 'planning' | 'engineering' | 'fabrication' | 'delivery' | 'erection';
 
@@ -183,6 +218,9 @@ export interface ProjectSpecs {
   wallCustomLengthFt?: number;
   turboVentSheetLengthMode?: 'calculated' | 'custom';
   turboVentSheetLengthFt?: number;
+  gateSheetLengthMode?: 'calculated' | 'custom';
+  gateSheetLengthFt?: number;
+  irregularBoundary?: IrregularShedConfig;
 }
 
 export function getBaySpacingAndFrames(length: number, autoOptimize: boolean = true): { baySpacing: number; numFrames: number } {
@@ -265,31 +303,457 @@ export function getTurboVentColIndices(
   return vents;
 }
 
+export const GATE_CANOPY_SIDE_MARGIN = 0.35; // Minimum 350mm each side past shutter opening (covers roller hood, brackets & motor box)
+export const WINDOW_CANOPY_SIDE_MARGIN = 0.18; // 180mm each side past window jambs
+export const DOWNPIPE_MAX_INTERVAL = 6.0; // 6m center-to-center box-profile downpipe spacing
+
+export function getRollingShutterCanopyDims(gateHeight: number, eaveHeight: number): {
+  projection: number;
+  straightZ: number;
+  noseRadius: number;
+  slopeAngle: number;
+  wallRiseY: number;
+  sideMargin: number;
+  developedSheetLen: number;
+} {
+  // Scale outward water-protection projection & side margin directly with shutter height
+  // (accounts for ~20°–22° wind-driven rain angle plus 0.34m roller drum hood depth)
+  const projection = Math.round(Math.min(1.85, Math.max(1.05, gateHeight * 0.38)) * 100) / 100;
+  const sideMargin = Math.round(Math.max(GATE_CANOPY_SIDE_MARGIN, Math.min(0.55, gateHeight * 0.12)) * 100) / 100;
+  const hoodHeight = 0.34;
+  const canopyBaseY = gateHeight + hoodHeight + 0.045;
+  const availH = Math.max(0.38, eaveHeight - canopyBaseY - 0.12);
+  const noseRadius = Math.round(Math.min(0.38, Math.max(0.28, availH * 0.62)) * 1000) / 1000;
+  const straightZ = Math.max(0, projection - noseRadius);
+
+  // Choose a sleek drainage pitch (~9°) clamped to available headroom below the eave
+  let slopeAngle = 0.16;
+  const testRise = noseRadius / Math.cos(slopeAngle) + straightZ * Math.tan(slopeAngle);
+  if (testRise > availH) {
+    slopeAngle = Math.max(0.05, Math.min(0.16, Math.atan2(Math.max(0.04, availH - noseRadius), Math.max(0.2, straightZ + noseRadius))));
+  }
+  const alphaJoin = Math.PI / 2 - slopeAngle;
+  const zJoin = straightZ + noseRadius * Math.cos(alphaJoin);
+  const yJoin = noseRadius * Math.sin(alphaJoin);
+  const wallRiseY = yJoin + zJoin * Math.tan(slopeAngle);
+
+  const straightSheetLen = zJoin / Math.cos(slopeAngle);
+  const arcSheetLen = noseRadius * Math.max(0.1, alphaJoin - 0.14);
+  const dripLen = 0.035;
+  const developedSheetLen = Math.round((straightSheetLen + arcSheetLen + dripLen) * 100) / 100;
+
+  return { projection, straightZ, noseRadius, slopeAngle, wallRiseY, sideMargin, developedSheetLen };
+}
+
+export function getWindowCanopyDims(openingH: number, eaveHeight: number, windowTopY: number): {
+  projection: number;
+  straightZ: number;
+  noseRadius: number;
+  slopeAngle: number;
+  wallRiseY: number;
+  sideMargin: number;
+  developedSheetLen: number;
+} {
+  // Match rolling shutter canopy architecture (sloped cantilever top transitioning into curved crimped bullnose)
+  const projection = Math.round(Math.min(0.95, Math.max(0.68, openingH * 0.68)) * 100) / 100;
+  const sideMargin = WINDOW_CANOPY_SIDE_MARGIN;
+  const canopyBaseY = windowTopY + 0.04;
+  const availH = Math.max(0.32, eaveHeight - canopyBaseY - 0.14);
+  const noseRadius = Math.round(Math.min(0.26, Math.max(0.20, availH * 0.55)) * 1000) / 1000;
+  const straightZ = Math.max(0.18, projection - noseRadius);
+
+  let slopeAngle = 0.16;
+  const testRise = noseRadius / Math.cos(slopeAngle) + straightZ * Math.tan(slopeAngle);
+  if (testRise > availH) {
+    slopeAngle = Math.max(0.05, Math.min(0.16, Math.atan2(Math.max(0.04, availH - noseRadius), Math.max(0.2, straightZ + noseRadius))));
+  }
+  const alphaJoin = Math.PI / 2 - slopeAngle;
+  const zJoin = straightZ + noseRadius * Math.cos(alphaJoin);
+  const yJoin = noseRadius * Math.sin(alphaJoin);
+  const wallRiseY = yJoin + zJoin * Math.tan(slopeAngle);
+
+  const straightSheetLen = zJoin / Math.cos(slopeAngle);
+  const arcSheetLen = noseRadius * Math.max(0.1, alphaJoin - 0.14);
+  const dripLen = 0.035;
+  const developedSheetLen = Math.round((straightSheetLen + arcSheetLen + dripLen) * 100) / 100;
+
+  return { projection, straightZ, noseRadius, slopeAngle, wallRiseY, sideMargin, developedSheetLen };
+}
+
+export function getDownpipeZPositions(lengthM: number): number[] {
+  const safeL = Math.max(0.6, lengthM || 0);
+  const endInset = Math.min(0.25, safeL * 0.15);
+  const usableLen = Math.max(0, safeL - 2 * endInset);
+  if (usableLen <= 0.1) return [safeL / 2];
+  const numIntervals = Math.max(1, Math.ceil(usableLen / DOWNPIPE_MAX_INTERVAL - 1e-6));
+  const positions: number[] = [];
+  for (let i = 0; i <= numIntervals; i++) {
+    positions.push(endInset + (i / numIntervals) * usableLen);
+  }
+  return positions;
+}
+
+export function pointInPolygon2D(px: number, py: number, poly: { x: number; y: number }[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y;
+    const xj = poly[j].x, yj = poly[j].y;
+    const intersect = (yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+/** Returns sorted [xMin, xMax] horizontal cross-section intervals of a 2D polygon at a given y (= 3D z) coordinate. */
+export function getPolygonXIntervalsAtZ(poly: { x: number; y: number }[], z: number): [number, number][] {
+  const xs: number[] = [];
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[j];
+    const b = poly[i];
+    if ((a.y <= z && b.y > z) || (b.y <= z && a.y > z)) {
+      const t = (z - a.y) / (b.y - a.y);
+      xs.push(a.x + t * (b.x - a.x));
+    }
+  }
+  xs.sort((a, b) => a - b);
+  const intervals: [number, number][] = [];
+  for (let k = 0; k + 1 < xs.length; k += 2) {
+    if (xs[k + 1] - xs[k] > 0.01) {
+      intervals.push([xs[k], xs[k + 1]]);
+    }
+  }
+  return intervals;
+}
+
+/** Returns sorted [zMin, zMax] vertical cross-section intervals of a 2D polygon at a given x coordinate. */
+export function getPolygonZIntervalsAtX(poly: { x: number; y: number }[], x: number): [number, number][] {
+  const zs: number[] = [];
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[j];
+    const b = poly[i];
+    if ((a.x <= x && b.x > x) || (b.x <= x && a.x > x)) {
+      const t = (x - a.x) / (b.x - a.x);
+      zs.push(a.y + t * (b.y - a.y));
+    }
+  }
+  zs.sort((a, b) => a - b);
+  const intervals: [number, number][] = [];
+  for (let k = 0; k + 1 < zs.length; k += 2) {
+    if (zs[k + 1] - zs[k] > 0.01) {
+      intervals.push([zs[k], zs[k + 1]]);
+    }
+  }
+  return intervals;
+}
+
+export function computeConflictFreeDownpipeZBySide(specs: ProjectSpecs): { Left: number[]; Right: number[] } {
+  const downpipeZBySide: { Left: number[]; Right: number[] } = { Left: [], Right: [] };
+  const l = specs.length || 0;
+  if (l <= 0 || specs.hasRoof === false || specs.hasDownPipes === false) return downpipeZBySide;
+
+  const baseZPositions = getDownpipeZPositions(l);
+  const shutterLayoutDP = getRollingShutterLayout(specs);
+  const openingsLayoutDP = getWallOpeningsLayout(specs);
+  const dpSides: Array<'Left' | 'Right'> = specs.roofType !== 'Single Slope' ? ['Left', 'Right'] : ['Left'];
+
+  dpSides.forEach((side) => {
+    const rawBlocked: [number, number][] = [];
+    if (shutterLayoutDP && shutterLayoutDP.wall === side) {
+      rawBlocked.push([shutterLayoutDP.gateStart - 0.55, shutterLayoutDP.gateEnd + 0.55]);
+    }
+    openingsLayoutDP
+      .filter((o) => o.wall === side)
+      .forEach((o) => {
+        const sidePad = o.type === 'window' ? WINDOW_CANOPY_SIDE_MARGIN + 0.14 : 0.14;
+        rawBlocked.push([o.sheetStart - sidePad, o.sheetStart + o.sheetWidth + sidePad]);
+      });
+
+    rawBlocked.sort((a, b) => a[0] - b[0]);
+    const mergedBlocked: [number, number][] = [];
+    for (const iv of rawBlocked) {
+      if (mergedBlocked.length === 0 || iv[0] > mergedBlocked[mergedBlocked.length - 1][1] + 0.02) {
+        mergedBlocked.push([iv[0], iv[1]]);
+      } else {
+        mergedBlocked[mergedBlocked.length - 1][1] = Math.max(mergedBlocked[mergedBlocked.length - 1][1], iv[1]);
+      }
+    }
+
+    const isBlocked = (zVal: number) => mergedBlocked.some(([b0, b1]) => zVal >= b0 && zVal <= b1);
+    const minZ = Math.min(0.25, l * 0.2);
+    const maxZ = Math.max(minZ, l - minZ);
+    const sideList: number[] = [];
+
+    const fitsCleanly = (zVal: number) =>
+      zVal >= minZ - 1e-4 &&
+      zVal <= maxZ + 1e-4 &&
+      !isBlocked(zVal) &&
+      !sideList.some((existing) => Math.abs(existing - zVal) < 0.35);
+
+    baseZPositions.forEach((rawZ) => {
+      let pz = rawZ;
+      if (isBlocked(pz)) {
+        const hit = mergedBlocked.find(([b0, b1]) => pz >= b0 && pz <= b1);
+        let resolved: number | null = null;
+        if (hit) {
+          const leftEdge = Math.max(minZ, hit[0] - 0.08);
+          const rightEdge = Math.min(maxZ, hit[1] + 0.08);
+          const candidates =
+            Math.abs(pz - leftEdge) <= Math.abs(rightEdge - pz)
+              ? [leftEdge, rightEdge]
+              : [rightEdge, leftEdge];
+          for (const cand of candidates) {
+            if (fitsCleanly(cand)) {
+              resolved = cand;
+              break;
+            }
+          }
+        }
+        if (resolved === null) {
+          for (let step = 0.25; step <= 3.0; step += 0.20) {
+            const cL = Math.max(minZ, pz - step);
+            const cR = Math.min(maxZ, pz + step);
+            if (fitsCleanly(cL)) {
+              resolved = cL;
+              break;
+            }
+            if (fitsCleanly(cR)) {
+              resolved = cR;
+              break;
+            }
+          }
+        }
+        if (resolved === null) return;
+        pz = resolved;
+      }
+      if (sideList.some((existing) => Math.abs(existing - pz) < 0.35)) return;
+      sideList.push(pz);
+    });
+
+    downpipeZBySide[side] = sideList.sort((a, b) => a - b);
+  });
+
+  return downpipeZBySide;
+}
+
 export function getOpeningVerticalPlacement(h: number, girtSpacing: number): {
   wy: number;
   wh: number;
   ly: number;
   louverH: number;
+  louverGirtBot: number;
+  louverGirtTop: number;
 } {
-  // Girts sit at y = 0.05 and y = p * girtSpacing (0.15m tall, spanning ±0.075m)
-  const girtHalfH = 0.075;
-  const clearBayH = Math.max(0.4, girtSpacing - 2 * girtHalfH);
+  // Window sill strictly starts at 1.0 m above floor (wall girts cut out across window like rolling shutter)
+  const winYMin = h >= 2.1 ? 1.0 : Math.max(0.35, Math.round(h * 0.25 * 100) / 100);
+  const wh = Math.round(Math.min(1.2, Math.max(0.6, h - winYMin - 0.65)) * 100) / 100;
+  const wy = Math.round((winYMin + wh / 2) * 1000) / 1000;
 
-  // Full vertical girt bays [k * girtSpacing, (k + 1) * girtSpacing] strictly below eave height h
-  const maxBayIdx = Math.max(0, Math.floor((h + 0.01) / girtSpacing) - 1);
-  const minBayIdx = maxBayIdx >= 1 ? 1 : 0;
+  // Position 1680 mm (1.68 m) louver cleanly between two wall girts (girtBot & girtTop):
+  // Standard 1.5 m girt spacing -> 1.50 m clear girt-to-girt span + 90 mm top overlap (under upper sheet) + 90 mm bottom overlap (over lower sheet) = 1.68 m.
+  const gs = girtSpacing > 0.2 ? girtSpacing : 1.5;
+  const louverH = h >= 2.15 ? 1.68 : Math.round(Math.max(0.6, h - 0.45) * 100) / 100;
 
-  // Position window strictly centered between two consecutive girts
-  const winBayIdx = Math.max(minBayIdx, Math.min(maxBayIdx, Math.floor((h * 0.45) / girtSpacing)));
-  const wy = (winBayIdx + 0.5) * girtSpacing;
-  const wh = Math.round(Math.min(0.9, Math.max(0.45, clearBayH - 0.18)) * 100) / 100;
+  let gTopIdx = Math.floor((h - 0.25) / gs);
+  const baySteps = gs >= 1.35 ? 1 : Math.max(1, Math.round(1.5 / gs));
+  if (gTopIdx < baySteps + 1 && gTopIdx >= baySteps) {
+    // Allow lower bay on shorter sheds
+  }
+  while (gTopIdx * gs + 0.12 > h - 0.12 && gTopIdx > baySteps) {
+    gTopIdx -= 1;
+  }
+  const gBotIdx = Math.max(1, gTopIdx - baySteps);
+  const louverGirtBot = Math.round(gBotIdx * gs * 1000) / 1000;
+  const louverGirtTop = Math.round(gTopIdx * gs * 1000) / 1000;
 
-  // Position louver strictly centered between two consecutive girts
-  const louverBayIdx = Math.max(minBayIdx, Math.min(maxBayIdx, Math.floor((h * 0.55) / girtSpacing)));
-  const ly = (louverBayIdx + 0.5) * girtSpacing;
-  const louverH = Math.round(Math.min(1.34, Math.max(0.5, clearBayH - 0.16)) * 100) / 100;
+  let ly: number;
+  if (louverGirtTop > louverGirtBot + 0.3 && louverGirtTop <= h - 0.15) {
+    ly = Math.round(((louverGirtBot + louverGirtTop) / 2) * 1000) / 1000;
+  } else {
+    const maxLouverTop = Math.max(louverH + 0.15, h - 0.30);
+    const targetLouverTop = Math.min(maxLouverTop, Math.max(louverH + 0.35, h - 0.45));
+    ly = Math.round((targetLouverTop - louverH / 2) * 1000) / 1000;
+  }
 
-  return { wy, wh, ly, louverH };
+  return { wy, wh, ly, louverH, louverGirtBot, louverGirtTop };
+}
+
+export interface RollingShutterLayout {
+  wall: 'Front' | 'Back' | 'Left' | 'Right';
+  isSideWall: boolean;
+  wallEffWidth: number;
+  numSheets: number;
+  sheetColsCount: number;
+  startCol: number;
+  endCol: number;
+  colIndices: number[];
+  gateStart: number;
+  gateEnd: number;
+  gateWidth: number;
+  centerCoord: number;
+  gateHeight: number;
+  topSheetPieces: number;
+  colTopLengths: { colIdx: number; topLen: number; segs: number; pcLen: number }[];
+  autoGateSheetLenMeters: number;
+  autoGateSheetLenFt: number;
+  gateSheetLenFt: number;
+  gateSheetLenMeters: number;
+}
+
+export function getUniformBottomWallHeight(
+  eaveHeight: number,
+  maxWallHeight: number,
+  maxSheetLen = 6.0,
+  girtSpacing = 1.5,
+  excludeTopGirt = false
+): number {
+  if (maxWallHeight <= maxSheetLen + 0.05) {
+    return maxWallHeight;
+  }
+  const gs = girtSpacing > 0.2 ? girtSpacing : 1.5;
+  // Always align the uniform bottom cladding split directly onto an existing horizontal wall girt (k * girtSpacing)
+  // so the horizontal sheet lap joint sits firmly over a structural girt and is fastened by that girt's screw row.
+  const maxSplitCeiling = Math.min(maxSheetLen, Math.max(gs, eaveHeight - (excludeTopGirt ? 0.35 : 0.20)));
+  let k = Math.floor((maxSplitCeiling + 1e-4) / gs);
+  if (k < 1) k = 1;
+  if (excludeTopGirt) {
+    const topEaveGirtIdx = Math.ceil(eaveHeight / gs);
+    if (k >= topEaveGirtIdx && k > 1) k = topEaveGirtIdx - 1;
+  }
+  return Math.round(k * gs * 1000) / 1000;
+}
+
+export function getWallColumnVerticalSegments(
+  colHeight: number,
+  uniformBottomH: number,
+  maxSheetLen = 6.0,
+  girtSpacing = 1.5
+): { yMin: number; yMax: number; isTop: boolean }[] {
+  if (colHeight <= 0.01) return [];
+  if (colHeight <= uniformBottomH + 0.05) {
+    return [{ yMin: 0, yMax: colHeight, isTop: false }];
+  }
+  const gs = girtSpacing > 0.2 ? girtSpacing : 1.5;
+  // Keep every subsequent horizontal split aligned to a wall girt as well
+  const girtAlignedStep = Math.max(gs, Math.floor((maxSheetLen + 1e-4) / gs) * gs);
+  const segs: { yMin: number; yMax: number; isTop: boolean }[] = [
+    { yMin: 0, yMax: uniformBottomH, isTop: false },
+  ];
+  let curY = uniformBottomH;
+  while (colHeight - curY > maxSheetLen + 0.05) {
+    segs.push({ yMin: curY, yMax: curY + girtAlignedStep, isTop: false });
+    curY += girtAlignedStep;
+  }
+  segs.push({ yMin: curY, yMax: colHeight, isTop: true });
+  return segs;
+}
+
+export function getRollingShutterLayout(specs: ProjectSpecs): RollingShutterLayout | null {
+  if (specs.hasWalls === false || specs.hasProfileGate === false) return null;
+
+  const l = specs.length;
+  const w = specs.width;
+  const h = specs.eaveHeight;
+  if (!l || !w || !h || isNaN(l) || isNaN(w) || isNaN(h) || l <= 0 || w <= 0 || h <= 0) {
+    return null;
+  }
+
+  const wall = specs.profileGatePosition || 'Front';
+  const isSideWall = wall === 'Left' || wall === 'Right';
+  const wallSpan = isSideWall ? l : w;
+  const wallEffWidth = specs.wallProfile === '6v Profile' ? 0.99 : (specs.wallProfile === '7v Profile' ? 1.188 : 1.0);
+  const numSheets = Math.max(1, Math.ceil(wallSpan / wallEffWidth - 0.001));
+
+  const targetW = Math.min(4, wallSpan * 0.6);
+  const maxInteriorCols = numSheets >= 3 ? numSheets - 2 : numSheets;
+  const sheetColsCount = Math.max(1, Math.min(maxInteriorCols, Math.round(targetW / wallEffWidth)));
+  const startCol = Math.floor((numSheets - sheetColsCount) / 2);
+  const endCol = startCol + sheetColsCount - 1;
+
+  const colIndices: number[] = [];
+  for (let c = startCol; c <= endCol; c++) colIndices.push(c);
+
+  const gateStart = isSideWall ? startCol * wallEffWidth : -w / 2 + startCol * wallEffWidth;
+  const gateEnd = isSideWall
+    ? Math.min(l, (endCol + 1) * wallEffWidth)
+    : Math.min(w / 2, -w / 2 + (endCol + 1) * wallEffWidth);
+  const gateWidth = Math.max(0.5, gateEnd - gateStart);
+  const centerCoord = (gateStart + gateEnd) / 2;
+  const gateHeight = Math.min(3, h * 0.8);
+
+  const getWallHeightAtX = (xVal: number) => {
+    if (specs.roofType === 'Single Slope') {
+      return h + (xVal + w / 2) * (specs.roofSlope / 100);
+    } else if (specs.roofType === 'Multi-Sloped Hut') {
+      const h_steep = (w / 4) * (specs.roofSlope * 1.5 / 100);
+      const h_shallow = (w / 4) * (specs.roofSlope * 0.5 / 100);
+      const absX = Math.abs(xVal);
+      if (absX >= w / 4) {
+        return h + (w / 2 - absX) * (h_steep / (w / 4));
+      }
+      return h + h_steep + (w / 4 - absX) * (h_shallow / (w / 4));
+    } else if (specs.roofType === 'Curved') {
+      const roofH = (w / 2) * (specs.roofSlope / 100) * 1.5;
+      const t = xVal / w + 0.5;
+      return h + 4 * roofH * (t - t * t);
+    }
+    const roofH = (w / 2) * (specs.roofSlope / 100);
+    return h + (w / 2 - Math.abs(xVal)) * (roofH / (w / 2));
+  };
+
+  const wallOverlap = 0.15;
+  let topSheetPieces = 0;
+  let totalTopLen = 0;
+  const colTopLengths: { colIdx: number; topLen: number; segs: number; pcLen: number }[] = [];
+
+  for (const colIdx of colIndices) {
+    const colStart = isSideWall ? colIdx * wallEffWidth : -w / 2 + colIdx * wallEffWidth;
+    const isLast = colIdx === numSheets - 1;
+    const colW = isLast ? Math.max(0.05, wallSpan - (numSheets - 1) * wallEffWidth) : wallEffWidth;
+    const colCenter = colStart + colW / 2;
+
+    const wallHeightAtCol = wall === 'Left'
+      ? h
+      : wall === 'Right'
+      ? (specs.roofType === 'Single Slope' ? h + w * (specs.roofSlope / 100) : h)
+      : getWallHeightAtX(colCenter);
+
+    const topLen = Math.max(0.2, wallHeightAtCol - gateHeight);
+    const segs = Math.max(1, Math.ceil(topLen / 6));
+    const pcLen = segs > 1 ? (topLen + (segs - 1) * wallOverlap) / segs : topLen;
+
+    topSheetPieces += segs;
+    totalTopLen += pcLen * segs;
+    colTopLengths.push({ colIdx, topLen, segs, pcLen });
+  }
+
+  const autoGateSheetLenMeters = topSheetPieces > 0 ? totalTopLen / topSheetPieces : Math.max(0.5, h - gateHeight);
+  const autoGateSheetLenFt = Math.round(autoGateSheetLenMeters * 3.28084 * 10) / 10;
+  const gateSheetLenFt = (specs.gateSheetLengthMode === 'custom' && specs.gateSheetLengthFt)
+    ? specs.gateSheetLengthFt
+    : autoGateSheetLenFt;
+  const gateSheetLenMeters = gateSheetLenFt * 0.3048;
+
+  return {
+    wall,
+    isSideWall,
+    wallEffWidth,
+    numSheets,
+    sheetColsCount,
+    startCol,
+    endCol,
+    colIndices,
+    gateStart,
+    gateEnd,
+    gateWidth,
+    centerCoord,
+    gateHeight,
+    topSheetPieces,
+    colTopLengths,
+    autoGateSheetLenMeters,
+    autoGateSheetLenFt,
+    gateSheetLenFt,
+    gateSheetLenMeters,
+  };
 }
 
 export interface WallOpeningPlacement {
@@ -338,16 +802,13 @@ export function getWallOpeningsLayout(specs: ProjectSpecs): WallOpeningPlacement
   const numXSheets = Math.ceil(w / wallEffWidth - 0.001);
   const numRoofSheets = Math.ceil(l / roofEffWidth - 0.001);
 
-  const isGateActive = specs.hasProfileGate !== false;
-  const gPos = specs.profileGatePosition || 'Front';
-  const isFrontOrBackGate = gPos === 'Front' || gPos === 'Back';
-  const gW = Math.min(4, (isFrontOrBackGate ? w : l) * 0.6);
-  const gH = Math.min(3, h * 0.8);
+  const shutter = getRollingShutterLayout(specs);
+  const gH = shutter ? shutter.gateHeight : Math.min(3, h * 0.8);
 
-  const isLeftGate = isGateActive && gPos === 'Left';
-  const isRightGate = isGateActive && gPos === 'Right';
-  const isFrontGate = isGateActive && gPos === 'Front';
-  const isBackGate = isGateActive && gPos === 'Back';
+  const isLeftGate = shutter?.wall === 'Left';
+  const isRightGate = shutter?.wall === 'Right';
+  const isFrontGate = shutter?.wall === 'Front';
+  const isBackGate = shutter?.wall === 'Back';
 
   const isWindowOnWall = (wall: 'Left' | 'Right' | 'Front' | 'Back') => {
     if (!hasWindows) return false;
@@ -411,6 +872,21 @@ export function getWallOpeningsLayout(specs: ProjectSpecs): WallOpeningPlacement
 
   const openings: WallOpeningPlacement[] = [];
 
+  // Precompute exact structural steel column coordinates along side walls and endwalls
+  // so windows are strictly positioned in clear bays between pillars, never in front of a column.
+  const { numFrames } = getBaySpacingAndFrames(l, specs.autoOptimize);
+  const sidePillarZs: number[] = [];
+  for (let i = 0; i < numFrames; i++) {
+    let z = numFrames > 1 ? (i / (numFrames - 1)) * l : l / 2;
+    if (i === 0) z = 0.35;
+    else if (i === numFrames - 1) z = l - 0.35;
+    sidePillarZs.push(z);
+  }
+  const endPillarXs: number[] = [-w / 2 + 0.35, w / 2 - 0.35];
+  if (specs.frameType === 'Multi-Span') {
+    endPillarXs.push(0);
+  }
+
   const populateWall = (
     wall: 'Left' | 'Right' | 'Front' | 'Back',
     baseCols: number[],
@@ -418,7 +894,8 @@ export function getWallOpeningsLayout(specs: ProjectSpecs): WallOpeningPlacement
     isSideWall: boolean,
     hasGate: boolean,
     gateStart: number,
-    gateEnd: number
+    gateEnd: number,
+    pillarCoords: number[]
   ) => {
     const wOn = isWindowOnWall(wall);
     const lOn = isLouverOnWall(wall);
@@ -439,35 +916,12 @@ export function getWallOpeningsLayout(specs: ProjectSpecs): WallOpeningPlacement
       return sheetStart < gateEnd && (sheetStart + sheetWidth) > gateStart;
     };
 
-    const candidateCols = [...baseCols];
-    // If both windows and louvers are enabled on this wall but only 1 turbo-vent column fits, add a second interior column when space permits
-    if (wOn && lOn && candidateCols.length === 1 && numSheets >= 4) {
-      const existing = candidateCols[0];
-      const altCol = existing + 2 <= numSheets - 2
-        ? existing + 2
-        : existing - 2 >= 1
-        ? existing - 2
-        : existing + 1 <= numSheets - 2
-        ? existing + 1
-        : Math.max(1, existing - 1);
-      if (altCol !== existing) {
-        candidateCols.push(altCol);
-        candidateCols.sort((a, b) => a - b);
-      }
-    }
+    const overlapsPillar = (colIdx: number, sidePad = 0.26) => {
+      const { sheetStart, sheetWidth } = getSheetSpan(colIdx);
+      return pillarCoords.some((pc) => pc >= sheetStart - sidePad && pc <= sheetStart + sheetWidth + sidePad);
+    };
 
-    const startWithWindow = wall === 'Left' || wall === 'Front';
-
-    candidateCols.forEach((colIdx, idx) => {
-      let type: 'window' | 'louver';
-      if (wOn && lOn) {
-        type = (idx % 2 === 0) ? (startWithWindow ? 'window' : 'louver') : (startWithWindow ? 'louver' : 'window');
-      } else if (wOn) {
-        type = 'window';
-      } else {
-        type = 'louver';
-      }
-
+    const pushOpening = (colIdx: number, type: 'window' | 'louver') => {
       const yCenter = type === 'window' ? wy : ly;
       const height = type === 'window' ? wh : louverH;
       const yMin = type === 'window' ? winYMin : louverYMin;
@@ -500,13 +954,91 @@ export function getWallOpeningsLayout(specs: ProjectSpecs): WallOpeningPlacement
         bottomSheetLen,
         topSheetLen,
       });
-    });
+    };
+
+    // 1. Place 1680mm louvers 1:1 on every turbo-ventilator-aligned column when louvers are active
+    const louverColSet = new Set<number>();
+    if (lOn) {
+      baseCols.forEach((colIdx) => {
+        if (!overlapsGate(colIdx, louverYMin)) {
+          pushOpening(colIdx, 'louver');
+          louverColSet.add(colIdx);
+        }
+      });
+    }
+
+    // 2. Place windows on dedicated clear columns strictly between structural pillars
+    // (away from louver columns, gates, and frame/wind columns so no window sits in front of a pillar)
+    if (wOn) {
+      const minCol = numSheets >= 3 ? 1 : 0;
+      const maxCol = numSheets >= 3 ? numSheets - 2 : numSheets - 1;
+      const winSet = new Set<number>();
+
+      const tryAddWinCol = (candidate: number, strictPillar = true) => {
+        if (candidate < minCol || candidate > maxCol) return false;
+        if (louverColSet.has(candidate) || overlapsGate(candidate, winYMin)) return false;
+        if (strictPillar && overlapsPillar(candidate, 0.26)) return false;
+        // Keep at least 1 full wall sheet clear between adjacent windows
+        for (const existing of winSet) {
+          if (Math.abs(existing - candidate) < 2) return false;
+        }
+        winSet.add(candidate);
+        return true;
+      };
+
+      const tryNearWinCol = (anchor: number) => {
+        const offsets = [0, -1, 1, -2, 2];
+        for (const off of offsets) {
+          if (tryAddWinCol(anchor + off, true)) return true;
+        }
+        return false;
+      };
+
+      if (!lOn) {
+        baseCols.forEach((colIdx) => {
+          tryNearWinCol(colIdx);
+        });
+      } else {
+        // First try exact midpoints between consecutive turbo/louver columns (shifting off any pillar)
+        for (let k = 0; k < baseCols.length - 1; k++) {
+          const mid = Math.round((baseCols[k] + baseCols[k + 1]) / 2);
+          tryNearWinCol(mid);
+        }
+        // Also fill balanced flank bays outside first/last louver when span permits
+        if (baseCols.length > 0) {
+          const firstL = baseCols[0];
+          const lastL = baseCols[baseCols.length - 1];
+          if (firstL - minCol >= 2) {
+            tryNearWinCol(Math.floor((minCol + firstL) / 2));
+          } else if (winSet.size === 0 && firstL - 1 >= minCol) {
+            tryNearWinCol(firstL - 1);
+          }
+          if (maxCol - lastL >= 2) {
+            tryNearWinCol(Math.ceil((lastL + maxCol) / 2));
+          } else if (winSet.size === 0 && lastL + 1 <= maxCol) {
+            tryNearWinCol(lastL + 1);
+          }
+        }
+      }
+
+      // Fallback for compact walls: pick any interior non-louver, non-gate, pillar-free column
+      if (winSet.size === 0) {
+        for (let c = minCol; c <= maxCol; c++) {
+          if (tryAddWinCol(c, true)) break;
+        }
+      }
+
+      const windowCols = Array.from(winSet).sort((a, b) => a - b);
+      windowCols.forEach((colIdx) => pushOpening(colIdx, 'window'));
+    }
   };
 
-  populateWall('Left', sideBaseCols, numZSheets, true, isLeftGate, l / 2 - gW / 2, l / 2 + gW / 2);
-  populateWall('Right', sideBaseCols, numZSheets, true, isRightGate, l / 2 - gW / 2, l / 2 + gW / 2);
-  populateWall('Front', endBaseCols, numXSheets, false, isFrontGate, -gW / 2, gW / 2);
-  populateWall('Back', endBaseCols, numXSheets, false, isBackGate, -gW / 2, gW / 2);
+  const gateStart = shutter ? shutter.gateStart : 0;
+  const gateEnd = shutter ? shutter.gateEnd : 0;
+  populateWall('Left', sideBaseCols, numZSheets, true, isLeftGate, gateStart, gateEnd, sidePillarZs);
+  populateWall('Right', sideBaseCols, numZSheets, true, isRightGate, gateStart, gateEnd, sidePillarZs);
+  populateWall('Front', endBaseCols, numXSheets, false, isFrontGate, gateStart, gateEnd, endPillarXs);
+  populateWall('Back', endBaseCols, numXSheets, false, isBackGate, gateStart, gateEnd, endPillarXs);
 
   return openings;
 }
@@ -589,6 +1121,124 @@ export const STANDARD_COLORS = [
   { name: 'RAL 9006 White Aluminium', hex: '#a5a5a5' },
 ];
 
+export const EXTRA_RAL_COLORS: Record<string, { name: string; hex: string }> = {
+  '1003': { name: 'RAL 1003 Signal Yellow', hex: '#f9a800' },
+  '1018': { name: 'RAL 1018 Zinc Yellow', hex: '#f8f32b' },
+  '1023': { name: 'RAL 1023 Traffic Yellow', hex: '#f7b500' },
+  '2002': { name: 'RAL 2002 Vermilion', hex: '#c63927' },
+  '2009': { name: 'RAL 2009 Traffic Orange', hex: '#de5307' },
+  '3003': { name: 'RAL 3003 Ruby Red', hex: '#8b1a1a' },
+  '3005': { name: 'RAL 3005 Wine Red', hex: '#5e2129' },
+  '3011': { name: 'RAL 3011 Brown Red', hex: '#781f19' },
+  '5005': { name: 'RAL 5005 Signal Blue', hex: '#1e2d6f' },
+  '5017': { name: 'RAL 5017 Traffic Blue', hex: '#063971' },
+  '5021': { name: 'RAL 5021 Water Blue', hex: '#256d7b' },
+  '5024': { name: 'RAL 5024 Pastel Blue', hex: '#5d9b9b' },
+  '6009': { name: 'RAL 6009 Fir Green', hex: '#31372b' },
+  '6018': { name: 'RAL 6018 Yellow Green', hex: '#57a639' },
+  '6021': { name: 'RAL 6021 Pale Green', hex: '#89ac76' },
+  '7001': { name: 'RAL 7001 Silver Grey', hex: '#8c969d' },
+  '7004': { name: 'RAL 7004 Signal Grey', hex: '#969992' },
+  '7011': { name: 'RAL 7011 Iron Grey', hex: '#434b4d' },
+  '7012': { name: 'RAL 7012 Basalt Grey', hex: '#4e5754' },
+  '7021': { name: 'RAL 7021 Black Grey', hex: '#23282b' },
+  '7030': { name: 'RAL 7030 Stone Grey', hex: '#8b8c7a' },
+  '7032': { name: 'RAL 7032 Pebble Grey', hex: '#b8b799' },
+  '7040': { name: 'RAL 7040 Window Grey', hex: '#9da1aa' },
+  '7047': { name: 'RAL 7047 Telegrey 4', hex: '#d0d0d0' },
+  '8014': { name: 'RAL 8014 Sepia Brown', hex: '#382c1e' },
+  '9007': { name: 'RAL 9007 Grey Aluminium', hex: '#8f8f8f' },
+  '9010': { name: 'RAL 9010 Pure White', hex: '#f7f7f7' },
+  '9016': { name: 'RAL 9016 Traffic White', hex: '#f6f6f6' },
+};
+
+export const normalizeHexColor = (hex: string): string => {
+  const cleaned = hex.trim().toLowerCase();
+  if (/^#[0-9a-f]{3}$/.test(cleaned)) {
+    return `#${cleaned[1]}${cleaned[1]}${cleaned[2]}${cleaned[2]}${cleaned[3]}${cleaned[3]}`;
+  }
+  return cleaned;
+};
+
+export const resolveColorCodeInput = (raw: string): { hex: string; name: string } | null => {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // 1. Check 4-digit RAL code (with or without "RAL" prefix)
+  const ralMatch = trimmed.match(/^(?:RAL\s*[-:]?\s*)?(\d{4})$/i);
+  if (ralMatch) {
+    const code = ralMatch[1];
+    const std = STANDARD_COLORS.find((c) => c.name.includes(`RAL ${code}`));
+    if (std) return { hex: std.hex, name: std.name };
+    const extra = EXTRA_RAL_COLORS[code];
+    if (extra) return { hex: extra.hex, name: extra.name };
+  }
+
+  // 2. Check 6-digit or 3-digit Hex code (with or without leading '#')
+  const hexMatch = trimmed.match(/^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/);
+  if (hexMatch) {
+    const norm = normalizeHexColor(`#${hexMatch[1]}`);
+    const std = STANDARD_COLORS.find((c) => c.hex.toLowerCase() === norm);
+    if (std) return { hex: std.hex, name: std.name };
+    const extra = Object.values(EXTRA_RAL_COLORS).find((c) => c.hex.toLowerCase() === norm);
+    if (extra) return { hex: extra.hex, name: extra.name };
+    return { hex: norm, name: `Custom (${norm.toUpperCase()})` };
+  }
+
+  // 3. Check partial name match (e.g. "sky blue", "anthracite", "RAL 5012")
+  if (trimmed.length >= 3) {
+    const lower = trimmed.toLowerCase();
+    const stdByName = STANDARD_COLORS.find((c) => c.name.toLowerCase().includes(lower));
+    if (stdByName) return { hex: stdByName.hex, name: stdByName.name };
+    const extraByName = Object.values(EXTRA_RAL_COLORS).find((c) => c.name.toLowerCase().includes(lower));
+    if (extraByName) return { hex: extraByName.hex, name: extraByName.name };
+  }
+
+  return null;
+};
+
+export const getColorDisplayName = (hex: string | undefined, fallbackHex = '#0089b6'): string => {
+  if (hex === 'transparent') return 'Clear Polycarbonate (Translucent)';
+  const raw = hex || fallbackHex;
+  const norm = normalizeHexColor(raw);
+  const std = STANDARD_COLORS.find((c) => c.hex.toLowerCase() === norm);
+  if (std) return std.name;
+  const extra = Object.values(EXTRA_RAL_COLORS).find((c) => c.hex.toLowerCase() === norm);
+  if (extra) return extra.name;
+  if (norm.startsWith('hsl(')) return `Distinct Sheet (${raw})`;
+  return `Custom (${norm.toUpperCase()})`;
+};
+
+export const getShortColorCode = (hex: string | undefined, fallbackHex = '#0089b6'): string => {
+  if (hex === 'transparent') return 'POLY-CLEAR';
+  const raw = hex || fallbackHex;
+  const norm = normalizeHexColor(raw);
+  const std = STANDARD_COLORS.find((c) => c.hex.toLowerCase() === norm);
+  if (std) {
+    const m = std.name.match(/RAL\s+\d{4}/i);
+    return m ? m[0] : norm.toUpperCase();
+  }
+  const extra = Object.values(EXTRA_RAL_COLORS).find((c) => c.hex.toLowerCase() === norm);
+  if (extra) {
+    const m = extra.name.match(/RAL\s+\d{4}/i);
+    return m ? m[0] : norm.toUpperCase();
+  }
+  return norm.toUpperCase();
+};
+
+export interface SelectedProductInfo {
+  id: string;
+  title: string;
+  category: 'Roof Sheet' | 'Wall Sheet' | 'Accessory' | 'Structure' | 'Overview';
+  subtitle?: string;
+  panelKey?: string;
+  panelType?: 'roof' | 'wall';
+  specColorKey?: keyof ProjectSpecs;
+  defaultColor?: string;
+  isSkylight?: boolean;
+  specsList: { label: string; value: string }[];
+}
+
 export const getPanelColor = (key: string, baseColor: string, type: 'roof' | 'wall', specs: ProjectSpecs, panelColors: Record<string, string>) => {
   if (panelColors[key]) return panelColors[key];
 
@@ -668,19 +1318,19 @@ function CameraManager({ isInside, specs }: { isInside: boolean, specs: ProjectS
     if (controls) {
       if (isInside) {
         camera.position.set(0, 1.6, specs.length / 4);
-        (camera as THREE.PerspectiveCamera).near = 0.1;
+        (camera as THREE.PerspectiveCamera).near = 0.02;
         (camera as THREE.PerspectiveCamera).fov = 85;
         (controls as any).target.set(0, 1.6, specs.length / 2);
         (controls as any).maxPolarAngle = Math.PI;
-        (controls as any).minDistance = 0.1;
+        (controls as any).minDistance = 0.08;
         (controls as any).maxDistance = Math.max(specs.width, specs.length);
       } else {
         camera.position.set(specs.width * 1.5, specs.eaveHeight * 2, specs.length * 1.5);
-        (camera as THREE.PerspectiveCamera).near = 0.5;
+        (camera as THREE.PerspectiveCamera).near = 0.025;
         (camera as THREE.PerspectiveCamera).fov = 45;
         (controls as any).target.set(0, specs.eaveHeight / 2, 0);
         (controls as any).maxPolarAngle = Math.PI / 2 - 0.05;
-        (controls as any).minDistance = 1;
+        (controls as any).minDistance = 0.10;
         (controls as any).maxDistance = 500;
       }
       camera.updateProjectionMatrix();
@@ -720,6 +1370,8 @@ export const getProfilePoints = (wSheet: number, profileType: string, isLast?: b
     edgeOffset = 0.010;
   }
 
+  const effW = is7v ? 1.188 : (is6v ? 0.99 : 1.0);
+  const targetSpan = isLast ? Math.max(wSheet, effW) : wSheet;
   const points: { x: number; y: number }[] = [];
   let currentX = 0;
 
@@ -730,13 +1382,14 @@ export const getProfilePoints = (wSheet: number, profileType: string, isLast?: b
 
     const stdPitch = 0.076;
     const stdHeight = 0.018;
-    const totalSteps = 200;
+    const totalSteps = Math.max(200, Math.ceil((targetSpan / stdPitch) * 16));
     for (let s = 1; s <= totalSteps; s++) {
-      const xVal = (s / totalSteps) * wSheet;
+      const xVal = (s / totalSteps) * targetSpan;
       const yVal = ((Math.sin((xVal / stdPitch) * Math.PI * 2 - Math.PI / 2) + 1) / 2) * stdHeight;
       points.push({ x: xVal, y: yVal });
     }
   } else {
+    const reqPeaks = Math.max(numPeaks, Math.ceil(targetSpan / pitch) + 2);
     const slopeW = (peakBaseW - peakTopW) / 2;
     const shortLegLen = 0.0181;
     const stdLegLen = 0.0351;
@@ -750,7 +1403,7 @@ export const getProfilePoints = (wSheet: number, profileType: string, isLast?: b
     points.push({ x: currentX, y: peakHeight - stepH });
     points.push({ x: currentX, y: peakHeight });
 
-    for (let k = 0; k < numPeaks; k++) {
+    for (let k = 0; k < reqPeaks; k++) {
       if (k === 0) {
         currentX += peakTopW;
         points.push({ x: currentX, y: peakHeight });
@@ -765,7 +1418,7 @@ export const getProfilePoints = (wSheet: number, profileType: string, isLast?: b
         points.push({ x: currentX, y: 0 });
       }
 
-      if (k < numPeaks - 1) {
+      if (k < reqPeaks - 1) {
         const ribH3D = 0.0035;
         currentX += 0.026;
         points.push({ x: currentX, y: 0 });
@@ -792,55 +1445,61 @@ export const getProfilePoints = (wSheet: number, profileType: string, isLast?: b
     points.push({ x: currentX, y: 0 });
   }
 
-  let adjustedWSheet = wSheet;
-  if (isLast) {
-    const idx = points.findIndex(p => p.x > wSheet);
-    if (idx !== -1) {
-      const cutY = points[idx - 1]
-        ? points[idx - 1].y + (wSheet - points[idx - 1].x) / (points[idx].x - points[idx - 1].x) * (points[idx].y - points[idx - 1].y)
-        : points[idx].y;
-      if (cutY > 0.001) {
-        for (let k = idx; k < points.length; k++) {
-          if (points[k].y <= 0.001) {
-            adjustedWSheet = points[k].x;
-            break;
-          }
+  // For cut terminal roof sheets (wSheet < effW), slice [effW - wSheet, effW] without reversing
+  // so the interior seam at px = wSheet (worldZ = sheetStart) mates continuously at exact rib pitch
+  // while the cut edge at px = 0 (worldZ = l) tucks cleanly under the gable barge flashing.
+  if (isLast && wSheet < effW - 0.0005) {
+    const shift = effW - wSheet;
+    const slicedPoints: { x: number; y: number }[] = [];
+    for (let k = 0; k < points.length; k++) {
+      const p = points[k];
+      const prev = k > 0 ? points[k - 1] : null;
+      if (p.x >= shift && p.x <= effW) {
+        if (prev && prev.x < shift) {
+          const t = (shift - prev.x) / (p.x - prev.x);
+          slicedPoints.push({ x: 0, y: prev.y + t * (p.y - prev.y) });
         }
-        if (adjustedWSheet === wSheet && points.length > 0) {
-          adjustedWSheet = points[points.length - 1].x;
+        slicedPoints.push({ x: p.x - shift, y: p.y });
+      } else if (p.x > effW) {
+        if (prev && prev.x <= effW) {
+          const t = (effW - prev.x) / (p.x - prev.x);
+          slicedPoints.push({ x: wSheet, y: prev.y + t * (p.y - prev.y) });
         }
+        break;
       }
     }
+    if (slicedPoints.length === 0) {
+      slicedPoints.push({ x: 0, y: 0 }, { x: wSheet, y: 0 });
+    } else {
+      if (slicedPoints[0].x > 1e-5) {
+        slicedPoints.unshift({ x: 0, y: slicedPoints[0].y });
+      }
+      if (slicedPoints[slicedPoints.length - 1].x < wSheet - 1e-5) {
+        slicedPoints.push({ x: wSheet, y: slicedPoints[slicedPoints.length - 1].y });
+      }
+    }
+    return slicedPoints;
   }
 
   const clippedPoints: { x: number; y: number }[] = [];
   for (let k = 0; k < points.length; k++) {
     const p = points[k];
-    if (p.x <= adjustedWSheet) {
+    if (p.x <= wSheet) {
       clippedPoints.push(p);
     } else {
       const prev = points[k - 1];
-      if (prev && prev.x < adjustedWSheet) {
-        const ratio = (adjustedWSheet - prev.x) / (p.x - prev.x);
+      if (prev && prev.x < wSheet) {
+        const ratio = (wSheet - prev.x) / (p.x - prev.x);
         const intersectedY = prev.y + ratio * (p.y - prev.y);
-        clippedPoints.push({ x: adjustedWSheet, y: intersectedY });
+        clippedPoints.push({ x: wSheet, y: intersectedY });
       }
       break;
     }
   }
 
-  if (clippedPoints.length > 0 && clippedPoints[clippedPoints.length - 1].x < adjustedWSheet) {
+  if (clippedPoints.length > 0 && clippedPoints[clippedPoints.length - 1].x < wSheet) {
     const last = clippedPoints[clippedPoints.length - 1];
-    clippedPoints.push({ x: adjustedWSheet, y: last.y });
-  }
-
-  if (isLast) {
-    const reversedPoints = clippedPoints.map(p => ({
-      x: adjustedWSheet - p.x,
-      y: p.y
-    }));
-    reversedPoints.sort((a, b) => a.x - b.x);
-    return reversedPoints;
+    clippedPoints.push({ x: wSheet, y: last.y });
   }
 
   return clippedPoints;
@@ -865,11 +1524,36 @@ export const createTrapezoidalShape = (wSheet: number, profileType: string, isLa
   return shape;
 };
 
-function SpinningTurboVent({ position, rotation = [0, 0, 0], weatherType, specs, sheetColor, ventSpan = 1.5 }: { position: [number, number, number]; rotation?: [number, number, number]; weatherType: string; specs?: ProjectSpecs; sheetColor?: string; ventSpan?: number }) {
+function SpinningTurboVent({
+  position,
+  rotation = [0, 0, 0],
+  weatherType,
+  specs,
+  sheetColor,
+  lowerSheetColor,
+  upperSheetColor,
+  ventSpan = 1.5,
+  mirrorProfileZ = false,
+}: {
+  position: [number, number, number];
+  rotation?: [number, number, number];
+  weatherType: string;
+  specs?: ProjectSpecs;
+  sheetColor?: string;
+  lowerSheetColor?: string;
+  upperSheetColor?: string;
+  ventSpan?: number;
+  mirrorProfileZ?: boolean;
+}) {
   const groupRef = useRef<THREE.Group>(null);
+  const resources = useCanvas3DResources();
 
   const profileType = specs?.roofProfile || '7v Profile';
   const effectiveRoofColor = sheetColor || specs?.roofColor || '#0089b6';
+  const effectiveLowerColor = lowerSheetColor || effectiveRoofColor;
+  const effectiveUpperColor = upperSheetColor || effectiveRoofColor;
+  const isLowerPoly = effectiveLowerColor === 'transparent';
+  const isUpperPoly = effectiveUpperColor === 'transparent';
   const wSheet = profileType === '6v Profile' ? 0.99 : (profileType === '7v Profile' ? 1.188 : 1.0);
   const zHalfWidth = wSheet / 2;
 
@@ -881,23 +1565,31 @@ function SpinningTurboVent({ position, rotation = [0, 0, 0], weatherType, specs,
     return createTrapezoidalShape(wSheet, profileType);
   }, [wSheet, profileType]);
 
+  // Dual-finish extruded overlap geometry (matches adjacent roof sheet exterior color & RAL 7035 interior)
+  const overlapGeo = useMemo(() => {
+    const geom = new THREE.ExtrudeGeometry(polyBaseProfileShape, { depth: overlapDepth, bevelEnabled: false });
+    applyDualFinishGroups(geom, -1);
+    return geom;
+  }, [polyBaseProfileShape, overlapDepth]);
+
+  useEffect(() => {
+    return () => {
+      overlapGeo.dispose();
+    };
+  }, [overlapGeo]);
+
+  const lowerOverlapMat = useMemo(
+    () => (isLowerPoly ? resources.polycarbonateMat : resources.getDualSheetMaterials(effectiveLowerColor)),
+    [resources, isLowerPoly, effectiveLowerColor]
+  );
+
+  const upperOverlapMat = useMemo(
+    () => (isUpperPoly ? resources.polycarbonateMat : resources.getDualSheetMaterials(effectiveUpperColor)),
+    [resources, isUpperPoly, effectiveUpperColor]
+  );
+
   const crestPositions = useMemo(() => {
-    const pts = getProfilePoints(wSheet, profileType);
-    const crests: { x: number; y: number }[] = [];
-    for (let i = 1; i < pts.length - 1; i++) {
-      const prev = pts[i - 1];
-      const curr = pts[i];
-      const next = pts[i + 1];
-      if (curr.y > 0.012 && curr.y >= prev.y && curr.y >= next.y) {
-        if (crests.length === 0 || Math.abs(curr.x - crests[crests.length - 1].x) > 0.035) {
-          crests.push({ x: curr.x, y: curr.y });
-        }
-      }
-    }
-    if (crests.length === 0) {
-      crests.push({ x: wSheet * 0.15, y: 0.03 }, { x: wSheet * 0.5, y: 0.03 }, { x: wSheet * 0.85, y: 0.03 });
-    }
-    return crests;
+    return getProfileCrestCenters(getProfilePoints(wSheet, profileType), wSheet);
   }, [wSheet, profileType]);
 
   const baseExtrudeSettings = useMemo(() => ({
@@ -922,24 +1614,33 @@ function SpinningTurboVent({ position, rotation = [0, 0, 0], weatherType, specs,
   });
 
   const isRightSlope = rotation[2] < -0.001;
-  const lowerOverlapPosX = isRightSlope ? (halfSpan - overlapDepth) : -halfSpan;
-  const upperOverlapPosX = isRightSlope ? -halfSpan : (halfSpan - overlapDepth);
+  // When mirrorProfileZ is true (IrregularShed3D), rotate -PI/2 around Y so profile +X maps to +Z
+  // (exact 0mm phase lock with IrregularCorrugatedRoofStrip) and extrusion +Z runs toward -X.
+  const extrudeRotY = mirrorProfileZ ? -Math.PI / 2 : Math.PI / 2;
+  const extrudePosZ = mirrorProfileZ ? -zHalfWidth : zHalfWidth;
+  const basePosX = mirrorProfileZ ? halfSpan : -halfSpan;
+  const lowerOverlapPosX = mirrorProfileZ
+    ? (isRightSlope ? halfSpan : (-halfSpan + overlapDepth))
+    : (isRightSlope ? (halfSpan - overlapDepth) : -halfSpan);
+  const upperOverlapPosX = mirrorProfileZ
+    ? (isRightSlope ? (-halfSpan + overlapDepth) : halfSpan)
+    : (isRightSlope ? -halfSpan : (halfSpan - overlapDepth));
 
   return (
     <group position={position} rotation={rotation}>
       {/* 1. Anterior Roof Sheet Overlap (Lower roof panel row extending over lower purlin beneath vent base plate) */}
-      <mesh receiveShadow castShadow position={[lowerOverlapPosX, -0.002, zHalfWidth]} rotation={[0, Math.PI / 2, 0]}>
-        <extrudeGeometry args={[polyBaseProfileShape, { depth: overlapDepth, bevelEnabled: false }]} />
-        <meshStandardMaterial
-          color={effectiveRoofColor}
-          roughness={0.3}
-          metalness={0.2}
-          side={THREE.DoubleSide}
-        />
-      </mesh>
+      <mesh
+        receiveShadow
+        castShadow
+        position={[lowerOverlapPosX, -0.002, extrudePosZ]}
+        rotation={[0, extrudeRotY, 0]}
+        geometry={overlapGeo}
+        material={lowerOverlapMat}
+        dispose={null}
+      />
 
       {/* 2. Transparent Polycarbonate Corrugated Base Plate (Molded to match roof corrugations, spanning from lower purlin to upper purlin) */}
-      <mesh receiveShadow castShadow position={[-halfSpan, 0.003, zHalfWidth]} rotation={[0, Math.PI / 2, 0]}>
+      <mesh receiveShadow castShadow position={[basePosX, 0.003, extrudePosZ]} rotation={[0, extrudeRotY, 0]}>
         <extrudeGeometry args={[polyBaseProfileShape, baseExtrudeSettings]} />
         <meshStandardMaterial
           color="#e0f2fe"
@@ -953,108 +1654,157 @@ function SpinningTurboVent({ position, rotation = [0, 0, 0], weatherType, specs,
       </mesh>
 
       {/* 3. Posterior Roof Sheet Overlap (Upper roof panel row extending over upper purlin above vent base plate) */}
-      <mesh receiveShadow castShadow position={[upperOverlapPosX, 0.006, zHalfWidth]} rotation={[0, Math.PI / 2, 0]}>
-        <extrudeGeometry args={[polyBaseProfileShape, { depth: overlapDepth, bevelEnabled: false }]} />
-        <meshStandardMaterial color={effectiveRoofColor} roughness={0.3} metalness={0.2} side={THREE.DoubleSide} />
-      </mesh>
+      <mesh
+        receiveShadow
+        castShadow
+        position={[upperOverlapPosX, 0.006, extrudePosZ]}
+        rotation={[0, extrudeRotY, 0]}
+        geometry={overlapGeo}
+        material={upperOverlapMat}
+        dispose={null}
+      />
 
-      {/* Central Throat Aperture / Air Duct Opening */}
-      <mesh position={[0, 0.015, 0]}>
-        <cylinderGeometry args={[0.34, 0.34, 0.016, 32]} />
-        <meshStandardMaterial color="#0f172a" roughness={0.9} metalness={0.1} />
-      </mesh>
-
-      {/* Securing Screws positioned directly on the V-component crests of the corrugated profile over both lower and upper purlins */}
+      {/* Centered 3D Threaded Securing Screws positioned dead-center on every corrugated crest over both purlins */}
       {crestPositions.map((crest, idx) => {
-        const fz = zHalfWidth - crest.x;
-        const screwY = crest.y + 0.006;
+        const fz = mirrorProfileZ ? (-zHalfWidth + crest.x) : (zHalfWidth - crest.x);
+        const screwY = crest.y + 0.0055;
+        const hasCaps = specs?.hasPVCCaps !== false;
+        const negXCapColor = isRightSlope
+          ? (isUpperPoly ? effectiveRoofColor : effectiveUpperColor)
+          : (isLowerPoly ? effectiveRoofColor : effectiveLowerColor);
+        const posXCapColor = isRightSlope
+          ? (isLowerPoly ? effectiveRoofColor : effectiveLowerColor)
+          : (isUpperPoly ? effectiveRoofColor : effectiveUpperColor);
+        const screwGeo = resources.getSDScrewGeo(hasCaps);
+        const negXMats = resources.getSDScrewMaterials(hasCaps, negXCapColor);
+        const posXMats = resources.getSDScrewMaterials(hasCaps, posXCapColor);
         return (
           <group key={`v_screw_group_${idx}`}>
-            {/* Securing Screw on Lower Purlin */}
-            <group position={[-halfSpan + 0.08, screwY, fz]}>
-              <mesh castShadow position={[0, 0.008, 0]}>
-                <cylinderGeometry args={[0.012, 0.012, 0.012, 6]} />
-                <meshStandardMaterial color="#1e293b" metalness={0.9} roughness={0.2} />
-              </mesh>
-              <mesh position={[0, 0.001, 0]}>
-                <cylinderGeometry args={[0.018, 0.018, 0.004, 12]} />
-                <meshStandardMaterial color="#0f172a" roughness={0.9} />
-              </mesh>
-              <mesh position={[0, -0.02, 0]}>
-                <cylinderGeometry args={[0.004, 0.004, 0.04, 8]} />
-                <meshStandardMaterial color="#475569" metalness={0.9} roughness={0.3} />
-              </mesh>
-            </group>
-
-            {/* Securing Screw on Upper Purlin */}
-            <group position={[halfSpan - 0.08, screwY, fz]}>
-              <mesh castShadow position={[0, 0.008, 0]}>
-                <cylinderGeometry args={[0.012, 0.012, 0.012, 6]} />
-                <meshStandardMaterial color="#1e293b" metalness={0.9} roughness={0.2} />
-              </mesh>
-              <mesh position={[0, 0.001, 0]}>
-                <cylinderGeometry args={[0.018, 0.018, 0.004, 12]} />
-                <meshStandardMaterial color="#0f172a" roughness={0.9} />
-              </mesh>
-              <mesh position={[0, -0.02, 0]}>
-                <cylinderGeometry args={[0.004, 0.004, 0.04, 8]} />
-                <meshStandardMaterial color="#475569" metalness={0.9} roughness={0.3} />
-              </mesh>
-            </group>
+            {/* Securing Screw on -X Purlin (dead-center on crest, visible 3D helical threads penetrating into purlin) */}
+            <mesh
+              position={[-halfSpan + 0.08, screwY, fz]}
+              geometry={screwGeo}
+              material={negXMats}
+              castShadow
+              dispose={null}
+            />
+            {/* Securing Screw on +X Purlin */}
+            <mesh
+              position={[halfSpan - 0.08, screwY, fz]}
+              geometry={screwGeo}
+              material={posXMats}
+              castShadow
+              dispose={null}
+            />
           </group>
         );
       })}
 
-      {/* 2. Molded Central Flange Ring on Polycarbonate Base */}
-      <mesh receiveShadow castShadow position={[0, 0.022, 0]}>
-        <cylinderGeometry args={[0.42, 0.45, 0.02, 32]} />
+      {/* 2. Molded Central Flange Ring seated cleanly above polycarbonate corrugated crests */}
+      <mesh receiveShadow castShadow position={[0, 0.032, 0]}>
+        <cylinderGeometry args={[0.42, 0.45, 0.014, 32]} />
         <meshStandardMaterial color="#cbd5e1" metalness={0.6} roughness={0.3} />
       </mesh>
 
       {/* 3. Tapered Base Curb Transition / Pitch Adaptor */}
-      <mesh receiveShadow castShadow position={[0, 0.08, 0]}>
-        <cylinderGeometry args={[0.28, 0.38, 0.11, 24]} />
+      <mesh receiveShadow castShadow position={[0, 0.082, 0]}>
+        <cylinderGeometry args={[0.28, 0.38, 0.115, 24]} />
         <meshStandardMaterial color="#e2e8f0" metalness={0.7} roughness={0.3} />
       </mesh>
 
       {/* 4. Upright Throat Neck Collar */}
-      <mesh receiveShadow castShadow position={[0, 0.19, 0]}>
-        <cylinderGeometry args={[0.26, 0.28, 0.12, 24]} />
-        <meshStandardMaterial color="#94a3b8" metalness={0.8} roughness={0.2} />
+      <mesh receiveShadow castShadow position={[0, 0.195, 0]}>
+        <cylinderGeometry args={[0.265, 0.28, 0.125, 24]} />
+        <meshStandardMaterial color="#94a3b8" metalness={0.8} roughness={0.22} />
       </mesh>
 
-      {/* Clamp Ring / Collar Flange */}
-      <mesh receiveShadow position={[0, 0.25, 0]}>
-        <cylinderGeometry args={[0.285, 0.285, 0.02, 24]} />
-        <meshStandardMaterial color="#475569" metalness={0.9} roughness={0.2} />
+      {/* Stationary Internal Bearing Spider & Central Vertical Drive Spindle (anchors spinning turbine to throat) */}
+      <group position={[0, 0.22, 0]}>
+        <mesh castShadow position={[0, 0.16, 0]}>
+          <cylinderGeometry args={[0.016, 0.016, 0.42, 12]} />
+          <meshStandardMaterial color="#334155" metalness={0.9} roughness={0.22} />
+        </mesh>
+        <mesh position={[0, 0, 0]}>
+          <cylinderGeometry args={[0.048, 0.052, 0.045, 16]} />
+          <meshStandardMaterial color="#475569" metalness={0.85} roughness={0.25} />
+        </mesh>
+        {[0, 1, 2].map((arm) => {
+          const a = (arm * Math.PI * 2) / 3;
+          return (
+            <mesh key={`spider_${arm}`} position={[Math.cos(a) * 0.13, 0, Math.sin(a) * 0.13]} rotation={[0, -a, 0]}>
+              <boxGeometry args={[0.26, 0.018, 0.024]} />
+              <meshStandardMaterial color="#475569" metalness={0.85} roughness={0.28} />
+            </mesh>
+          );
+        })}
+      </group>
+
+      {/* Clamp Ring / Throat Bearing Collar Flange */}
+      <mesh receiveShadow castShadow position={[0, 0.252, 0]}>
+        <cylinderGeometry args={[0.288, 0.288, 0.024, 28]} />
+        <meshStandardMaterial color="#334155" metalness={0.88} roughness={0.22} />
       </mesh>
 
-      {/* 5. Spinning Wind-Driven Turbine Head */}
-      <group ref={groupRef} position={[0, 0.26, 0]}>
-        {/* Main Spherical Turbine Shell */}
-        <mesh receiveShadow castShadow position={[0, 0.15, 0]}>
-          <sphereGeometry args={[0.32, 24, 16, 0, Math.PI * 2, 0, Math.PI / 2]} />
-          <meshStandardMaterial color="#f1f5f9" metalness={0.85} roughness={0.15} side={THREE.DoubleSide} />
+      {/* 5. Grounded Spinning Wind-Driven Turbine Head (seated directly onto throat bearing collar with zero gap!) */}
+      <group ref={groupRef} position={[0, 0.256, 0]}>
+        {/* Lower Rotating Base Shroud Ring overlapping throat clamp collar */}
+        <mesh receiveShadow castShadow position={[0, 0.016, 0]}>
+          <cylinderGeometry args={[0.278, 0.282, 0.034, 28, 1, true]} />
+          <meshStandardMaterial color="#cbd5e1" metalness={0.85} roughness={0.2} side={THREE.DoubleSide} />
+        </mesh>
+        {/* Lower Rotor Support Collar Ring */}
+        <mesh receiveShadow position={[0, 0.028, 0]} rotation={[Math.PI / 2, 0, 0]}>
+          <torusGeometry args={[0.268, 0.012, 10, 28]} />
+          <meshStandardMaterial color="#94a3b8" metalness={0.85} roughness={0.22} />
         </mesh>
 
-        {/* Top Central Hub Cap / Spindle Cover */}
-        <mesh receiveShadow position={[0, 0.32, 0]}>
-          <cylinderGeometry args={[0.07, 0.08, 0.04, 16]} />
+        {/* Internal 3-Spoke Rotor Spider linking lower & upper rings to central bearing shaft */}
+        {[0, 1, 2].map((sp) => {
+          const a = (sp * Math.PI * 2) / 3 + 0.5;
+          return (
+            <group key={`rotor_spoke_${sp}`} rotation={[0, a, 0]}>
+              <mesh position={[0.135, 0.028, 0]}>
+                <boxGeometry args={[0.27, 0.014, 0.018]} />
+                <meshStandardMaterial color="#64748b" metalness={0.85} roughness={0.25} />
+              </mesh>
+              <mesh position={[0.145, 0.225, 0]}>
+                <boxGeometry args={[0.29, 0.014, 0.018]} />
+                <meshStandardMaterial color="#64748b" metalness={0.85} roughness={0.25} />
+              </mesh>
+            </group>
+          );
+        })}
+
+        {/* Upper Turbine Crown Ring connecting vane tops into the domed cap */}
+        <mesh receiveShadow position={[0, 0.228, 0]} rotation={[Math.PI / 2, 0, 0]}>
+          <torusGeometry args={[0.296, 0.013, 10, 28]} />
+          <meshStandardMaterial color="#cbd5e1" metalness={0.85} roughness={0.2} />
+        </mesh>
+
+        {/* Domed Top Turbine Cap seated seamlessly on the upper crown ring */}
+        <mesh receiveShadow castShadow position={[0, 0.222, 0]} scale={[1, 0.52, 1]}>
+          <sphereGeometry args={[0.312, 28, 16, 0, Math.PI * 2, 0, Math.PI / 2]} />
+          <meshStandardMaterial color="#f1f5f9" metalness={0.85} roughness={0.16} side={THREE.DoubleSide} />
+        </mesh>
+
+        {/* Top Central Hub Cap / Spindle Bearing Cover */}
+        <mesh receiveShadow position={[0, 0.382, 0]}>
+          <cylinderGeometry args={[0.068, 0.082, 0.036, 18]} />
           <meshStandardMaterial color="#475569" metalness={0.9} roughness={0.2} />
         </mesh>
-        <mesh receiveShadow position={[0, 0.35, 0]}>
-          <sphereGeometry args={[0.04, 12, 12]} />
+        <mesh receiveShadow position={[0, 0.405, 0]}>
+          <sphereGeometry args={[0.038, 14, 14]} />
           <meshStandardMaterial color="#334155" metalness={0.9} roughness={0.2} />
         </mesh>
 
-        {/* 12 Aerofoil Turbine Vanes / Curved Fins */}
-        {Array.from({ length: 12 }).map((_, idx) => {
-          const angle = (idx * Math.PI * 2) / 12;
-          const r = 0.24;
+        {/* 18 Continuous Aerofoil Turbine Vanes anchored directly from Lower Ring (y=0.014) to Upper Crown (y=0.236) */}
+        {Array.from({ length: 18 }).map((_, idx) => {
+          const angle = (idx * Math.PI * 2) / 18;
+          const r = 0.278;
           return (
-            <group key={idx} position={[r * Math.cos(angle), 0.16, r * Math.sin(angle)]} rotation={[0, -angle + 0.4, 0.2]}>
+            <group key={idx} position={[r * Math.cos(angle), 0.125, r * Math.sin(angle)]} rotation={[0, -angle + 0.42, 0.12]}>
               <mesh receiveShadow castShadow>
-                <boxGeometry args={[0.015, 0.22, 0.09]} />
+                <boxGeometry args={[0.012, 0.228, 0.088]} />
                 <meshStandardMaterial color="#cbd5e1" metalness={0.85} roughness={0.2} side={THREE.DoubleSide} />
               </mesh>
             </group>
@@ -1069,10 +1819,14 @@ function PolycarbonateLouver({
   keyStr,
   position,
   rotation = [0, 0, 0],
-  width = 1.3,
+  width = 1.188,
   height = 1.68,
   wallProfile = '7v Profile',
-  specs
+  xOffset = 0,
+  mirrorX = false,
+  upperSheetColor,
+  lowerSheetColor,
+  specs,
 }: {
   keyStr: string;
   position: [number, number, number];
@@ -1080,103 +1834,157 @@ function PolycarbonateLouver({
   width?: number;
   height?: number;
   wallProfile?: string;
+  xOffset?: number;
+  mirrorX?: boolean;
+  upperSheetColor?: string;
+  lowerSheetColor?: string;
   specs?: ProjectSpecs;
 }) {
-  const panelWidth = width; // 1 x 1300mm = 1.3m total width
+  const resources = useCanvas3DResources();
+  const panelWidth = width;
+  const fallbackWallColor = specs?.wallColor || '#0089b6';
+  const effUpperColor = upperSheetColor || fallbackWallColor;
+  const effLowerColor = lowerSheetColor || fallbackWallColor;
+  const hasCaps = specs?.hasPVCCaps !== false;
+  const overlapDepth = 0.20;
 
-  // Profile shape for corrugated polycarbonate sheet matching wall corrugated profile
+  // Phase-aligned wall profile points matching the exact rib coordinates of wall cladding directly above/below
+  const alignedPts = useMemo(() => {
+    const rawPts = getWallProfilePointsOffset(width, wallProfile, xOffset, false);
+    return mirrorX
+      ? rawPts.map((p) => ({ x: width - p.x, y: p.y })).reverse()
+      : rawPts;
+  }, [width, wallProfile, xOffset, mirrorX]);
+
+  // Shape extruded along +Z then rotated [-Math.PI/2, 0, 0]: shape -Y maps to outward +Z (flush with wall cladding crests)
   const polyBaseProfileShape = useMemo(() => {
-    return createTrapezoidalShape(width, wallProfile);
-  }, [width, wallProfile]);
+    const shape = new THREE.Shape();
+    if (alignedPts.length === 0) return shape;
+    const thickness = 0.0022;
+    shape.moveTo(alignedPts[0].x, -alignedPts[0].y);
+    for (let k = 1; k < alignedPts.length; k++) {
+      shape.lineTo(alignedPts[k].x, -alignedPts[k].y);
+    }
+    for (let k = alignedPts.length - 1; k >= 0; k--) {
+      shape.lineTo(alignedPts[k].x, -(alignedPts[k].y - thickness));
+    }
+    shape.closePath();
+    return shape;
+  }, [alignedPts]);
 
-  // Crest positions along the width for fastening screws on the designated pitch
-  const crestPositions = useMemo(() => {
-    const pts = getProfilePoints(width, wallProfile);
-    const crests: { x: number; y: number }[] = [];
-    for (let i = 1; i < pts.length - 1; i++) {
-      const prev = pts[i - 1];
-      const curr = pts[i];
-      const next = pts[i + 1];
-      if (curr.y > 0.012 && curr.y >= prev.y && curr.y >= next.y) {
-        if (crests.length === 0 || Math.abs(curr.x - crests[crests.length - 1].x) > 0.035) {
-          crests.push({ x: curr.x, y: curr.y });
-        }
-      }
-    }
-    if (crests.length === 0) {
-      crests.push({ x: width * 0.06, y: 0.03 }, { x: width * 0.94, y: 0.03 });
-    }
-    // Filter out screws positioned in the central area of the louver (only keep outer perimeter edges)
-    const edgeCrests = crests.filter(c => Math.abs(c.x - width / 2) >= width * 0.35);
-    if (edgeCrests.length === 0) {
-      return [{ x: width * 0.06, y: 0.03 }, { x: width * 0.94, y: 0.03 }];
-    }
-    return edgeCrests;
-  }, [width, wallProfile]);
+  // Dual-finish extruded cladding overlap geometry (consistent with SpinningTurboVent overlap architecture):
+  // Shape -Y maps to outward +Z (painted exterior sheet color) and shape +Y maps to inward -Z (RAL 7035 backer).
+  const overlapGeo = useMemo(() => {
+    const geom = new THREE.ExtrudeGeometry(polyBaseProfileShape, { depth: overlapDepth, bevelEnabled: false });
+    applyDualFinishGroups(geom, 1);
+    return geom;
+  }, [polyBaseProfileShape, overlapDepth]);
+
+  useEffect(() => {
+    return () => {
+      overlapGeo.dispose();
+    };
+  }, [overlapGeo]);
+
+  const upperOverlapMat = useMemo(
+    () => resources.getDualSheetMaterials(effUpperColor),
+    [resources, effUpperColor]
+  );
+
+  const lowerOverlapMat = useMemo(
+    () => resources.getDualSheetMaterials(effLowerColor),
+    [resources, effLowerColor]
+  );
+
+  // Fastening pitch positions matching wall cladding screw pitch (valley/pan centers along aligned corrugated profile)
+  const claddingPitchPositions = useMemo(() => {
+    return getProfileCladdingScrewCenters(alignedPts, width, wallProfile);
+  }, [alignedPts, width, wallProfile]);
 
   const baseExtrudeSettings = useMemo(() => ({
-    depth: height, // 1680mm vertically along the wall
+    depth: height, // 1680mm vertically spanning cleanly between top & bottom wall girts
     bevelEnabled: false,
   }), [height]);
 
   const halfHeight = height / 2;
+  const girtScrewInset = Math.min(0.10, overlapDepth * 0.5);
+  const louverScrewGeo = resources.getSDScrewGeo(hasCaps);
+  const louverLowerScrewMats = resources.getSDScrewMaterials(hasCaps, effLowerColor);
+  const louverUpperScrewMats = resources.getSDScrewMaterials(hasCaps, effUpperColor);
 
   return (
     <group key={keyStr} position={position} rotation={rotation}>
-      {/* Main Louver Object (Corrugated Sheet & Fasteners) rotated 180 degrees horizontally */}
-      <group rotation={[0, Math.PI, 0]}>
-        {/* Flush-mounted Polycarbonate Corrugated Louver Sheet (1300mm wide = 1.3m, translucent ice blue) */}
-        <mesh receiveShadow castShadow position={[-width / 2, -halfHeight, 0.001]} rotation={[-Math.PI / 2, 0, 0]}>
-          <extrudeGeometry args={[polyBaseProfileShape, baseExtrudeSettings]} />
-          <meshStandardMaterial
-            color="#e0f2fe"
-            roughness={0.15}
-            metalness={0.1}
-            transparent
-            opacity={0.68}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
+      {/* 1. Lower Cladding Sheet Overlap (tucked INSIDE/BEHIND bottom of louver so water sheds outside) */}
+      <mesh
+        receiveShadow
+        castShadow
+        position={[-width / 2, -halfHeight, -0.002]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        geometry={overlapGeo}
+        material={lowerOverlapMat}
+        dispose={null}
+      />
 
-        {/* Fasteners executed on the designated pitch along Top Girt (+halfHeight - 0.03) and Bottom Girt (-halfHeight + 0.03) */}
-        {crestPositions.map((crest, idx) => {
-          const screwX = -width / 2 + crest.x;
-          const screwZ = crest.y + 0.006;
-          return (
-            <group key={`louver_pitch_screw_${idx}`}>
-              {/* Bottom Girt Pitch Screw */}
-              <group position={[screwX, -halfHeight + 0.03, screwZ]} rotation={[Math.PI / 2, 0, 0]}>
-                <mesh castShadow position={[0, 0, 0.006]}>
-                  <cylinderGeometry args={[0.01, 0.01, 0.01, 6]} />
-                  <meshStandardMaterial color="#1e293b" metalness={0.9} roughness={0.2} />
-                </mesh>
-                <mesh position={[0, 0, 0.001]}>
-                  <cylinderGeometry args={[0.016, 0.016, 0.003, 12]} />
-                  <meshStandardMaterial color="#0f172a" roughness={0.9} />
-                </mesh>
-              </group>
+      {/* 2. Phase-Aligned Flush-Mounted Polycarbonate Corrugated Louver Sheet */}
+      <mesh receiveShadow castShadow position={[-width / 2, -halfHeight, 0.002]} rotation={[-Math.PI / 2, 0, 0]}>
+        <extrudeGeometry args={[polyBaseProfileShape, baseExtrudeSettings]} />
+        <meshStandardMaterial
+          color="#e0f2fe"
+          roughness={0.15}
+          metalness={0.1}
+          transparent
+          opacity={0.68}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
 
-              {/* Top Girt Pitch Screw */}
-              <group position={[screwX, halfHeight - 0.03, screwZ]} rotation={[Math.PI / 2, 0, 0]}>
-                <mesh castShadow position={[0, 0, 0.006]}>
-                  <cylinderGeometry args={[0.01, 0.01, 0.01, 6]} />
-                  <meshStandardMaterial color="#1e293b" metalness={0.9} roughness={0.2} />
-                </mesh>
-                <mesh position={[0, 0, 0.001]}>
-                  <cylinderGeometry args={[0.016, 0.016, 0.003, 12]} />
-                  <meshStandardMaterial color="#0f172a" roughness={0.9} />
-                </mesh>
-              </group>
-            </group>
-          );
-        })}
-      </group>
+      {/* 3. Upper Cladding Sheet Overlap (lapping OUTSIDE/OVER the upper section of louver, consistent with Turbo assembly) */}
+      <mesh
+        receiveShadow
+        castShadow
+        position={[-width / 2, halfHeight - overlapDepth, 0.006]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        geometry={overlapGeo}
+        material={upperOverlapMat}
+        dispose={null}
+      />
 
-      {/* Louver Slat Ventilation Blades (1300mm panel) - Downward oriented for weather shedding */}
-      {Array.from({ length: 8 }).map((_, s) => {
-        const slatY = -halfHeight + 0.18 + s * (height - 0.36) / 7;
+      {/* Centered 3D Threaded Fasteners at exact wall cladding pitch along both Top & Bottom Girt lines */}
+      {claddingPitchPositions.map((pt, idx) => {
+        const screwX = -width / 2 + pt.x;
+        const screwZBottom = pt.y + 0.0035;
+        const screwZTop = pt.y + 0.0075;
         return (
-          <group key={`louver_slat_${s}`} position={[0, slatY, 0.020]}>
+          <group key={`louver_pitch_screw_${idx}`}>
+            {/* Bottom Girt Fastener (centered in cladding valley, 3D threaded shank driving into lower girt) */}
+            <mesh
+              position={[screwX, -halfHeight + girtScrewInset, screwZBottom]}
+              rotation={[Math.PI / 2, 0, 0]}
+              geometry={louverScrewGeo}
+              material={louverLowerScrewMats}
+              castShadow
+              dispose={null}
+            />
+            {/* Top Girt Fastener (centered in cladding valley through upper cladding lap into top girt) */}
+            <mesh
+              position={[screwX, halfHeight - girtScrewInset, screwZTop]}
+              rotation={[Math.PI / 2, 0, 0]}
+              geometry={louverScrewGeo}
+              material={louverUpperScrewMats}
+              castShadow
+              dispose={null}
+            />
+          </group>
+        );
+      })}
+
+      {/* Louver Slat Ventilation Blades - strictly inside the clear daylight zone between top & bottom girts */}
+      {Array.from({ length: 7 }).map((_, s) => {
+        const clearStart = -halfHeight + overlapDepth + 0.07;
+        const clearEnd = halfHeight - overlapDepth - 0.07;
+        const slatY = clearStart + (s * (clearEnd - clearStart)) / 6;
+        return (
+          <group key={`louver_slat_${s}`} position={[0, slatY, 0.022]}>
             <mesh position={[0, 0, 0]} rotation={[-0.42, 0, 0]}>
               <boxGeometry args={[panelWidth - 0.03, 0.13, 0.008]} />
               <meshStandardMaterial color="#bae6fd" transparent opacity={0.75} roughness={0.2} side={THREE.DoubleSide} />
@@ -1184,6 +1992,158 @@ function PolycarbonateLouver({
           </group>
         );
       })}
+    </group>
+  );
+}
+
+/**
+ * Shared Industrial 2-Track Powder-Coated Aluminum Sliding Window used consistently
+ * across both regular rectangular PEB sheds and irregular boundary sheds.
+ * Features hollow 2-track outer casing, RAL 7035-backed perimeter wall flashing &
+ * sloped weather sill, staggered left/right sliding aluminum sashes, center interlock
+ * meeting stile, metallic sash handles, and 5 mm tinted tempered float glazing.
+ */
+function IndustrialSlidingWindow({
+  width,
+  height,
+  trimColor = '#0089b6',
+}: {
+  width: number;
+  height: number;
+  trimColor?: string;
+}) {
+  const resources = useCanvas3DResources();
+  const outerFrameT = 0.048;
+  const outerFrameD = 0.088;
+  const sashT = 0.028;
+  const sashD = 0.026;
+  const clearW = Math.max(0.24, width - outerFrameT * 2);
+  const clearH = Math.max(0.24, height - outerFrameT * 2);
+  const sashOverlap = 0.026;
+  const sashW = clearW / 2 + sashOverlap / 2;
+  const sashH = clearH - 0.01;
+  const leftSashX = -clearW / 2 + sashW / 2;
+  const rightSashX = clearW / 2 - sashW / 2;
+  const glassW = Math.max(0.10, sashW - sashT * 2 + 0.008);
+  const glassH = Math.max(0.10, sashH - sashT * 2 + 0.008);
+
+  // Dual-finish perimeter J-flashing (color-matched exterior + RAL 7035 interior)
+  const trimDualMats = resources.getAccessoryBoxMaterials(trimColor, [5], 0.34, 0.42);
+  const sillDualMats = resources.getAccessoryBoxMaterials(trimColor, [3, 5], 0.34, 0.42);
+
+  return (
+    <group>
+      {/* 1. Outer Color-Matched Wall Cutout J-Flashing Perimeter Casing */}
+      <mesh position={[0, height / 2 + 0.018, 0.024]} castShadow receiveShadow material={trimDualMats} dispose={null}>
+        <boxGeometry args={[width + 0.072, 0.036, 0.062]} />
+      </mesh>
+      <mesh position={[-width / 2 - 0.018, 0, 0.024]} castShadow receiveShadow material={trimDualMats} dispose={null}>
+        <boxGeometry args={[0.036, height + 0.02, 0.062]} />
+      </mesh>
+      <mesh position={[width / 2 + 0.018, 0, 0.024]} castShadow receiveShadow material={trimDualMats} dispose={null}>
+        <boxGeometry args={[0.036, height + 0.02, 0.062]} />
+      </mesh>
+      {/* Sloped External Weather Sill Drip Flashing */}
+      <mesh position={[0, -height / 2 - 0.018, 0.044]} rotation={[0.16, 0, 0]} castShadow receiveShadow material={sillDualMats} dispose={null}>
+        <boxGeometry args={[width + 0.095, 0.026, 0.115]} />
+      </mesh>
+
+      {/* 2. Powder-Coated Anodized Aluminum 2-Track Outer Frame (Hollow 4-sided channel) */}
+      <mesh position={[0, height / 2 - outerFrameT / 2, 0.012]} castShadow receiveShadow>
+        <boxGeometry args={[width, outerFrameT, outerFrameD]} />
+        <meshStandardMaterial color="#273449" roughness={0.34} metalness={0.78} />
+      </mesh>
+      <mesh position={[0, -height / 2 + outerFrameT / 2, 0.012]} castShadow receiveShadow>
+        <boxGeometry args={[width, outerFrameT, outerFrameD]} />
+        <meshStandardMaterial color="#273449" roughness={0.34} metalness={0.78} />
+      </mesh>
+      <mesh position={[-width / 2 + outerFrameT / 2, 0, 0.012]} castShadow receiveShadow>
+        <boxGeometry args={[outerFrameT, clearH, outerFrameD]} />
+        <meshStandardMaterial color="#273449" roughness={0.34} metalness={0.78} />
+      </mesh>
+      <mesh position={[width / 2 - outerFrameT / 2, 0, 0.012]} castShadow receiveShadow>
+        <boxGeometry args={[outerFrameT, clearH, outerFrameD]} />
+        <meshStandardMaterial color="#273449" roughness={0.34} metalness={0.78} />
+      </mesh>
+      {/* Aluminum bottom slider twin-rail track divider */}
+      <mesh position={[0, -height / 2 + outerFrameT + 0.005, 0.012]}>
+        <boxGeometry args={[clearW, 0.01, 0.012]} />
+        <meshStandardMaterial color="#94a3b8" roughness={0.28} metalness={0.85} />
+      </mesh>
+
+      {/* 3. Left Sliding Sash (Exterior Track, z = +0.025) */}
+      <group position={[leftSashX, 0, 0.025]}>
+        <mesh position={[0, sashH / 2 - sashT / 2, 0]} castShadow>
+          <boxGeometry args={[sashW, sashT, sashD]} />
+          <meshStandardMaterial color="#475569" roughness={0.3} metalness={0.82} />
+        </mesh>
+        <mesh position={[0, -sashH / 2 + sashT / 2, 0]} castShadow>
+          <boxGeometry args={[sashW, sashT, sashD]} />
+          <meshStandardMaterial color="#475569" roughness={0.3} metalness={0.82} />
+        </mesh>
+        <mesh position={[-sashW / 2 + sashT / 2, 0, 0]} castShadow>
+          <boxGeometry args={[sashT, sashH - sashT * 2, sashD]} />
+          <meshStandardMaterial color="#475569" roughness={0.3} metalness={0.82} />
+        </mesh>
+        <mesh position={[sashW / 2 - sashT / 2, 0, 0]} castShadow>
+          <boxGeometry args={[sashT, sashH - sashT * 2, sashD]} />
+          <meshStandardMaterial color="#334155" roughness={0.32} metalness={0.84} />
+        </mesh>
+        {/* Brushed aluminum pull handle */}
+        <mesh position={[-sashW / 2 + sashT + 0.016, 0, sashD / 2 + 0.008]}>
+          <boxGeometry args={[0.014, 0.13, 0.014]} />
+          <meshStandardMaterial color="#cbd5e1" roughness={0.22} metalness={0.9} />
+        </mesh>
+        {/* 5 mm Tinted Tempered Float Glass Pane */}
+        <mesh position={[0, 0, 0]}>
+          <boxGeometry args={[glassW, glassH, 0.008]} />
+          <meshStandardMaterial
+            color="#7dd3fc"
+            roughness={0.08}
+            metalness={0.25}
+            transparent
+            opacity={0.44}
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+      </group>
+
+      {/* 4. Right Sliding Sash (Interior Track, z = -0.003) */}
+      <group position={[rightSashX, 0, -0.003]}>
+        <mesh position={[0, sashH / 2 - sashT / 2, 0]} castShadow>
+          <boxGeometry args={[sashW, sashT, sashD]} />
+          <meshStandardMaterial color="#475569" roughness={0.3} metalness={0.82} />
+        </mesh>
+        <mesh position={[0, -sashH / 2 + sashT / 2, 0]} castShadow>
+          <boxGeometry args={[sashW, sashT, sashD]} />
+          <meshStandardMaterial color="#475569" roughness={0.3} metalness={0.82} />
+        </mesh>
+        <mesh position={[-sashW / 2 + sashT / 2, 0, 0]} castShadow>
+          <boxGeometry args={[sashT, sashH - sashT * 2, sashD]} />
+          <meshStandardMaterial color="#334155" roughness={0.32} metalness={0.84} />
+        </mesh>
+        <mesh position={[sashW / 2 - sashT / 2, 0, 0]} castShadow>
+          <boxGeometry args={[sashT, sashH - sashT * 2, sashD]} />
+          <meshStandardMaterial color="#475569" roughness={0.3} metalness={0.82} />
+        </mesh>
+        {/* Brushed aluminum pull handle */}
+        <mesh position={[sashW / 2 - sashT - 0.016, 0, sashD / 2 + 0.008]}>
+          <boxGeometry args={[0.014, 0.13, 0.014]} />
+          <meshStandardMaterial color="#cbd5e1" roughness={0.22} metalness={0.9} />
+        </mesh>
+        {/* 5 mm Tinted Tempered Float Glass Pane */}
+        <mesh position={[0, 0, 0]}>
+          <boxGeometry args={[glassW, glassH, 0.008]} />
+          <meshStandardMaterial
+            color="#7dd3fc"
+            roughness={0.08}
+            metalness={0.25}
+            transparent
+            opacity={0.44}
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+      </group>
     </group>
   );
 }
@@ -1309,75 +2269,858 @@ function ForceVectorArrows({ specs, weatherType }: { specs: ProjectSpecs; weathe
   );
 }
 
+export interface ShedEaveOutlet {
+  t: number;
+  gx: number;
+  gz: number;
+  pipeX: number;
+  pipeZ: number;
+  mouthX: number;
+  mouthZ: number;
+  mouthY: number;
+  nx: number;
+  nz: number;
+  topY: number;
+}
+
+export interface ShedEaveDrainageRun {
+  id: string;
+  ax: number;
+  az: number;
+  bx: number;
+  bz: number;
+  nx: number;
+  nz: number;
+  len: number;
+  angleY: number;
+  gutterY: number;
+  gutterYA: number;
+  gutterYB: number;
+  pitchAngle: number;
+  eaveY: number;
+  outlets: ShedEaveOutlet[];
+}
+
+export function getShedRoofSurfaceY(specs: ProjectSpecs, x: number): { y: number; slopeAngle: number; flowDirX: number } {
+  const w = Math.max(0.5, specs.width || 10);
+  const h = Math.max(1.0, specs.eaveHeight || 5);
+  const slope = (specs.roofSlope || 10) / 100;
+  const isTruss = specs.frameType === 'Truss';
+  const purlinOff = isTruss
+    ? (specs.roofType === 'Curved' ? 0.255 : specs.roofType === 'Multi-Sloped Hut' ? 0.235 : 0.25)
+    : (specs.roofType === 'Curved' ? 0.325 : 0.5);
+  const panelYOff = purlinOff + 0.075;
+
+  if (specs.roofType === 'Single Slope') {
+    const angle = Math.atan(slope);
+    // Plane offset by panelYOff perpendicular to slope sits at panelYOff / cos(angle) vertically
+    const y = h + (x + w / 2) * slope + panelYOff / Math.max(0.25, Math.cos(angle));
+    return { y, slopeAngle: angle, flowDirX: -1 };
+  }
+  if (specs.roofType === 'Curved') {
+    const roofH = (w / 2) * slope * 1.5;
+    const t = Math.max(-0.08, Math.min(1.08, x / w + 0.5));
+    const yArc = h + 4 * roofH * (t - t * t);
+    const dyDx = (4 * roofH / w) * (1 - 2 * t);
+    const theta = Math.atan(dyDx);
+    return { y: yArc + panelYOff / Math.max(0.25, Math.cos(theta)), slopeAngle: Math.abs(theta), flowDirX: x < 0 ? -1 : 1 };
+  }
+  const angle = Math.atan(slope);
+  const y = h + Math.max(0, w / 2 - Math.abs(x)) * slope + panelYOff / Math.max(0.25, Math.cos(angle));
+  return { y, slopeAngle: angle, flowDirX: x < 0 ? -1 : 1 };
+}
+
+export function getShedEaveDrainageRuns(specs: ProjectSpecs): ShedEaveDrainageRun[] {
+  const w = Math.max(0.5, specs.width || 10);
+  const l = Math.max(1.0, specs.length || 10);
+  const h = Math.max(1.0, specs.eaveHeight || 5);
+  const slope = (specs.roofSlope || 10) / 100;
+  const isTruss = specs.frameType === 'Truss';
+  const purlinOff = isTruss
+    ? (specs.roofType === 'Curved' ? 0.255 : specs.roofType === 'Multi-Sloped Hut' ? 0.235 : 0.25)
+    : (specs.roofType === 'Curved' ? 0.325 : 0.5);
+  const panelYOff = purlinOff + 0.075;
+  const overhang = specs.hasGutters !== false ? 0.075 : 0.50;
+  const wallOuterOffset = 0.01 + (specs.wallProfile === 'Standard' ? 0.018 : 0.030);
+  const gutterW = 0.24;
+  const gutterH = 0.22;
+  const gutterBackClearance = wallOuterOffset + 0.012;
+  const gutterOffsetOut = gutterBackClearance + gutterW / 2;
+  const pipeDepth = 0.10;
+  const pipeOffsetOut = wallOuterOffset + pipeDepth / 2 + 0.018;
+
+  const computeEaveY = (xEdge: number) => {
+    const surf = getShedRoofSurfaceY(specs, xEdge);
+    return surf.y - overhang * Math.sin(surf.slopeAngle);
+  };
+
+  if (specs.irregularBoundary?.enabled && specs.irregularBoundary.vertices.length >= 3) {
+    const verts = specs.irregularBoundary.vertices;
+    let signed2 = 0;
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      signed2 += a.x * b.y - b.x * a.y;
+    }
+    const ccw = signed2 > 0;
+    const wallEffWidthIrreg = specs.wallProfile === '6v Profile' ? 0.99 : (specs.wallProfile === '7v Profile' ? 1.188 : 1.0);
+
+    // Identify rolling shutter edge & doorway span (matching IrregularShed3D) so downpipes never block shutters
+    let gateEdgeIdx = -1;
+    let gateBlockMin = -1;
+    let gateBlockMax = -1;
+    if (specs.hasWalls !== false && specs.hasProfileGate !== false) {
+      const prefWall = specs.profileGatePosition || 'Front';
+      const targetN =
+        prefWall === 'Front' ? { x: 0, z: -1 }
+        : prefWall === 'Back' ? { x: 0, z: 1 }
+        : prefWall === 'Left' ? { x: -1, z: 0 }
+        : { x: 1, z: 0 };
+      let bestScore = -Infinity;
+      let bestLen = 0;
+      for (let i = 0; i < verts.length; i++) {
+        const a = verts[i];
+        const b = verts[(i + 1) % verts.length];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        if (len < 2.2) continue;
+        const nx = (ccw ? (b.y - a.y) : -(b.y - a.y)) / len;
+        const nz = (ccw ? -(b.x - a.x) : (b.x - a.x)) / len;
+        const score = (nx * targetN.x + nz * targetN.z) * 10 + Math.min(len, 12) * 0.25;
+        if (score > bestScore) {
+          bestScore = score;
+          gateEdgeIdx = i;
+          bestLen = len;
+        }
+      }
+      if (gateEdgeIdx >= 0 && bestLen >= 2.0) {
+        const numCols = Math.max(1, Math.ceil(bestLen / wallEffWidthIrreg - 0.001));
+        const targetW = Math.min(4.0, bestLen * 0.55);
+        const maxInterior = numCols >= 3 ? numCols - 2 : numCols;
+        const colsCount = Math.max(1, Math.min(maxInterior, Math.round(targetW / wallEffWidthIrreg)));
+        const startCol = Math.floor((numCols - colsCount) / 2);
+        const endCol = startCol + colsCount - 1;
+        gateBlockMin = startCol * wallEffWidthIrreg - 0.55;
+        gateBlockMax = Math.min(bestLen, (endCol + 1) * wallEffWidthIrreg) + 0.55;
+      }
+    }
+
+    const runs: ShedEaveDrainageRun[] = [];
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      const dx0 = b.x - a.x;
+      const dz0 = b.y - a.y;
+      const len = Math.hypot(dx0, dz0);
+      if (len < 1.2) continue;
+      const nx = (ccw ? dz0 : -dz0) / len;
+      const nz = (ccw ? -dx0 : dx0) / len;
+      // Attach gutters strictly to true draining eave edges (excluding steep gable/rake walls)
+      const isLeftEave = nx < -0.65;
+      const isRightEave = specs.roofType !== 'Single Slope' && nx > 0.65;
+      if (!isLeftEave && !isRightEave) continue;
+      // Orient pStart -> pEnd so local +Z matches outward normal (nx, nz)
+      const pStart = ccw ? b : a;
+      const pEnd = ccw ? a : b;
+      const dx = pEnd.x - pStart.x;
+      const dz = pEnd.y - pStart.y;
+      const eaveYA = computeEaveY(pStart.x);
+      const eaveYB = computeEaveY(pEnd.x);
+      const gutterYA = eaveYA - 0.015 - gutterH / 2;
+      const gutterYB = eaveYB - 0.015 - gutterH / 2;
+      const gutterY = (gutterYA + gutterYB) / 2;
+      const eaveY = (eaveYA + eaveYB) / 2;
+      const angleY = Math.atan2(-dz, dx);
+      const pitchAngle = Math.atan2(gutterYB - gutterYA, len);
+
+      const minD = Math.min(0.32, len * 0.15);
+      const maxD = Math.max(minD, len - minD);
+      const rawDs = getDownpipeZPositions(len);
+      const resolvedDs: number[] = [];
+      for (const rawD of rawDs) {
+        let d = Math.max(minD, Math.min(maxD, rawD));
+        if (i === gateEdgeIdx && d >= gateBlockMin && d <= gateBlockMax) {
+          const leftCand = Math.max(minD, gateBlockMin - 0.08);
+          const rightCand = Math.min(maxD, gateBlockMax + 0.08);
+          const prefersLeft = Math.abs(d - leftCand) <= Math.abs(rightCand - d);
+          const ordered = prefersLeft ? [leftCand, rightCand] : [rightCand, leftCand];
+          const picked = ordered.find(
+            (cand) =>
+              (cand < gateBlockMin || cand > gateBlockMax) &&
+              !resolvedDs.some((prev) => Math.abs(prev - cand) < 0.35)
+          );
+          if (picked !== undefined) d = picked;
+        }
+        if (!resolvedDs.some((prev) => Math.abs(prev - d) < 0.30)) {
+          resolvedDs.push(d);
+        }
+      }
+      const dpTs = resolvedDs.map((d) => Math.max(0.06, Math.min(0.94, d / len)));
+      const outlets: ShedEaveOutlet[] = dpTs.map((t) => {
+        const bx = pStart.x + dx * t;
+        const bz = pStart.y + dz * t;
+        const gx = bx + nx * gutterOffsetOut;
+        const gz = bz + nz * gutterOffsetOut;
+        const pipeX = bx + nx * pipeOffsetOut;
+        const pipeZ = bz + nz * pipeOffsetOut;
+        const gYAtT = gutterYA + (gutterYB - gutterYA) * t;
+        return {
+          t,
+          gx,
+          gz,
+          pipeX,
+          pipeZ,
+          mouthX: pipeX + nx * 0.145,
+          mouthZ: pipeZ + nz * 0.145,
+          mouthY: 0.065,
+          nx,
+          nz,
+          topY: gYAtT - gutterH / 2,
+        };
+      });
+      runs.push({
+        id: `irreg_eave_${i}`,
+        ax: pStart.x + nx * gutterOffsetOut,
+        az: pStart.y + nz * gutterOffsetOut,
+        bx: pEnd.x + nx * gutterOffsetOut,
+        bz: pEnd.y + nz * gutterOffsetOut,
+        nx,
+        nz,
+        len,
+        angleY,
+        gutterY,
+        gutterYA,
+        gutterYB,
+        pitchAngle,
+        eaveY,
+        outlets,
+      });
+    }
+    return runs;
+  }
+
+  // Regular rectangular shed eave drainage runs
+  let eaveY = h + panelYOff / Math.max(0.25, Math.cos(Math.atan(slope))) - overhang * Math.sin(Math.atan(slope));
+  if (specs.roofType === 'Curved') {
+    const roofH = (w / 2) * slope * 1.5;
+    const tLeft = -overhang / w;
+    const yArcLeft = h + 4 * roofH * (tLeft - tLeft * tLeft);
+    const slopeLeft = (4 * roofH / w) * (1 - 2 * tLeft);
+    eaveY = yArcLeft + panelYOff / Math.max(0.25, Math.cos(Math.atan(slopeLeft)));
+  }
+  const gutterY = eaveY - 0.015 - gutterH / 2;
+  const dpBySide = computeConflictFreeDownpipeZBySide(specs);
+  const runs: ShedEaveDrainageRun[] = [];
+
+  const addRectRun = (side: 'Left' | 'Right', sign: -1 | 1) => {
+    const gx = sign * (w / 2 + gutterOffsetOut);
+    const pipeX = sign * (w / 2 + pipeOffsetOut);
+    const zList = dpBySide[side];
+    runs.push({
+      id: `rect_eave_${side}`,
+      ax: gx,
+      az: 0,
+      bx: gx,
+      bz: l,
+      nx: sign,
+      nz: 0,
+      len: l,
+      angleY: Math.PI / 2,
+      gutterY,
+      gutterYA: gutterY,
+      gutterYB: gutterY,
+      pitchAngle: 0,
+      eaveY,
+      outlets: zList.map((pz) => ({
+        t: pz / l,
+        gx,
+        gz: pz,
+        pipeX,
+        pipeZ: pz,
+        mouthX: pipeX + sign * 0.145,
+        mouthZ: pz,
+        mouthY: 0.065,
+        nx: sign,
+        nz: 0,
+        topY: gutterY - gutterH / 2,
+      })),
+    });
+  };
+
+  addRectRun('Left', -1);
+  if (specs.roofType !== 'Single Slope') {
+    addRectRun('Right', 1);
+  }
+  return runs;
+}
+
+const _rainDummy = new THREE.Object3D();
+
 function WeatherEffects({ weatherType, specs }: { weatherType: string; specs: ProjectSpecs }) {
-  const rainRef = useRef<THREE.Points>(null);
+  const rainInstRef = useRef<THREE.InstancedMesh>(null);
+  const runoffInstRef = useRef<THREE.InstancedMesh>(null);
+  const gutterFlowInstRef = useRef<THREE.InstancedMesh>(null);
+  const spoutFlowInstRef = useRef<THREE.InstancedMesh>(null);
+  const splashInstRef = useRef<THREE.InstancedMesh>(null);
+  const rippleInstRef = useRef<THREE.InstancedMesh>(null);
   const snowRef = useRef<THREE.Points>(null);
   const windRef = useRef<THREE.Group>(null);
 
-  const particleCount = 600;
+  const isRainy = weatherType === 'rain' || weatherType === 'storm';
+  const isStorm = weatherType === 'storm';
+  const w = Math.max(1, specs.width || 10);
+  const l = Math.max(1, specs.length || 10);
+  const h = Math.max(1, specs.eaveHeight || 5);
+  const hasRoof = specs.hasRoof !== false;
+  const hasGutters = hasRoof && specs.hasGutters !== false;
+  const hasDownPipes = hasRoof && specs.hasDownPipes !== false;
+  const isIrregular = !!(specs.irregularBoundary?.enabled && specs.irregularBoundary.vertices.length >= 3);
+  const irregVerts = isIrregular ? specs.irregularBoundary!.vertices : null;
 
-  // Rain initialization
-  const rainPositions = useMemo(() => {
-    const arr = new Float32Array(particleCount * 3);
-    for (let i = 0; i < particleCount; i++) {
-      arr[i * 3] = (Math.random() - 0.5) * specs.width * 3.0;
-      arr[i * 3 + 1] = Math.random() * specs.eaveHeight * 3.5;
-      arr[i * 3 + 2] = (Math.random() - 0.5) * specs.length * 2.5;
-    }
-    return arr;
-  }, [specs.width, specs.length, specs.eaveHeight]);
+  const rainCount = 520;
+  const runoffCount = 340;
+  const gutterFlowCount = 220;
+  const spoutFlowCount = 240;
+  const splashCount = 220;
+  const snowCount = 550;
 
-  const rainVelocities = useMemo(() => {
-    const arr = new Float32Array(particleCount);
-    for (let i = 0; i < particleCount; i++) {
-      arr[i] = 12.0 + Math.random() * 8.0;
-    }
-    return arr;
+  const drainageRuns = useMemo(() => getShedEaveDrainageRuns(specs), [specs]);
+  const allOutlets = useMemo(() => drainageRuns.flatMap((r) => r.outlets), [drainageRuns]);
+  const rippleCount = Math.max(1, allOutlets.length * 3);
+
+  // Shared reusable geometries & glossy water materials (disposed on unmount)
+  const waterAssets = useMemo(() => {
+    const rainGeo = new THREE.CylinderGeometry(0.011, 0.008, 0.48, 4);
+    const runoffGeo = new THREE.BoxGeometry(0.32, 0.018, 0.045);
+    const beadGeo = new THREE.SphereGeometry(0.032, 6, 5);
+    const spoutDropGeo = new THREE.CylinderGeometry(0.022, 0.016, 0.14, 5);
+    const splashGeo = new THREE.SphereGeometry(0.022, 5, 4);
+    const rippleGeo = new THREE.RingGeometry(0.08, 0.115, 20);
+    rippleGeo.rotateX(-Math.PI / 2);
+    const puddleGeo = new THREE.CircleGeometry(0.38, 22);
+    puddleGeo.rotateX(-Math.PI / 2);
+
+    const rainMat = new THREE.MeshBasicMaterial({
+      color: '#bae6fd',
+      transparent: true,
+      opacity: 0.58,
+      depthWrite: false,
+    });
+    const runoffMat = new THREE.MeshStandardMaterial({
+      color: '#7dd3fc',
+      emissive: '#0284c7',
+      emissiveIntensity: 0.25,
+      roughness: 0.08,
+      metalness: 0.15,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+    });
+    const gutterStreamMat = new THREE.MeshStandardMaterial({
+      color: '#38bdf8',
+      emissive: '#0369a1',
+      emissiveIntensity: 0.22,
+      roughness: 0.06,
+      metalness: 0.2,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const spoutStreamMat = new THREE.MeshStandardMaterial({
+      color: '#bae6fd',
+      emissive: '#0ea5e9',
+      emissiveIntensity: 0.3,
+      roughness: 0.05,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.82,
+      depthWrite: false,
+    });
+    const splashMat = new THREE.MeshBasicMaterial({
+      color: '#e0f2fe',
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const puddleMat = new THREE.MeshStandardMaterial({
+      color: '#0284c7',
+      roughness: 0.06,
+      metalness: 0.35,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+
+    return {
+      rainGeo,
+      runoffGeo,
+      beadGeo,
+      spoutDropGeo,
+      splashGeo,
+      rippleGeo,
+      puddleGeo,
+      rainMat,
+      runoffMat,
+      gutterStreamMat,
+      spoutStreamMat,
+      splashMat,
+      puddleMat,
+    };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      waterAssets.rainGeo.dispose();
+      waterAssets.runoffGeo.dispose();
+      waterAssets.beadGeo.dispose();
+      waterAssets.spoutDropGeo.dispose();
+      waterAssets.splashGeo.dispose();
+      waterAssets.rippleGeo.dispose();
+      waterAssets.puddleGeo.dispose();
+      waterAssets.rainMat.dispose();
+      waterAssets.runoffMat.dispose();
+      waterAssets.gutterStreamMat.dispose();
+      waterAssets.spoutStreamMat.dispose();
+      waterAssets.splashMat.dispose();
+      waterAssets.puddleMat.dispose();
+    };
+  }, [waterAssets]);
+
+  // Precomputed parabolic pouring jet tubes from each downpipe hollow 45° shoe to the ground
+  const spoutArcTubes = useMemo(() => {
+    if (!hasDownPipes || allOutlets.length === 0) return [];
+    return allOutlets.map((o) => {
+      const pts: THREE.Vector3[] = [];
+      const steps = 10;
+      const vOut = isStorm ? 0.62 : 0.42;
+      const tTotal = 0.24;
+      for (let s = 0; s <= steps; s++) {
+        const u = s / steps;
+        const t = u * tTotal;
+        const px = o.mouthX + o.nx * vOut * t;
+        const pz = o.mouthZ + o.nz * vOut * t;
+        const py = Math.max(0.01, o.mouthY + 0.055 - 0.18 * t - 4.9 * t * t * 0.45);
+        // Blend smoothly down to y=0.015 at u=1
+        const pyGround = Math.max(0.012, (o.mouthY + 0.055) * (1 - u * u));
+        pts.push(new THREE.Vector3(px, Math.min(py, pyGround), pz));
+      }
+      const curve = new THREE.CatmullRomCurve3(pts);
+      return {
+        geo: new THREE.TubeGeometry(curve, 12, isStorm ? 0.032 : 0.025, 7, false),
+        impactX: o.mouthX + o.nx * (isStorm ? 0.165 : 0.125),
+        impactZ: o.mouthZ + o.nz * (isStorm ? 0.165 : 0.125),
+      };
+    });
+  }, [allOutlets, hasDownPipes, isStorm]);
+
+  useEffect(() => {
+    return () => {
+      spoutArcTubes.forEach((t) => t.geo.dispose());
+    };
+  }, [spoutArcTubes]);
+
+  // Persistent mutable state buffers for zero-GC animation in useFrame
+  const rainState = useMemo(() => {
+    const pos = new Float32Array(rainCount * 3);
+    const vel = new Float32Array(rainCount);
+    const spanX = w * 2.4;
+    const spanZ = l * 2.2;
+    const maxY = h * 2.8 + 6;
+    const peakRoofY = getShedRoofSurfaceY(specs, 0).y + 0.55;
+    for (let i = 0; i < rainCount; i++) {
+      const rx = (Math.random() - 0.5) * spanX;
+      const rz = (Math.random() - 0.5) * spanZ;
+      const localZ = rz + l / 2;
+      const overShed = hasRoof && (irregVerts
+        ? pointInPolygon2D(rx, localZ, irregVerts)
+        : Math.abs(rx) <= w / 2 + 0.35 && localZ >= -0.25 && localZ <= l + 0.25);
+      pos[i * 3] = rx;
+      pos[i * 3 + 1] = overShed
+        ? peakRoofY + Math.random() * Math.max(3, maxY - peakRoofY)
+        : Math.random() * maxY;
+      pos[i * 3 + 2] = rz;
+      vel[i] = 13.5 + Math.random() * 7.0;
+    }
+    return { pos, vel };
+  }, [w, l, h, hasRoof, irregVerts, specs]);
+
+  // Roof runoff particles: (sideIdx, u in [0..1] down slope, localZ in [0..l], speed)
+  const runoffState = useMemo(() => {
+    const u = new Float32Array(runoffCount);
+    const z = new Float32Array(runoffCount);
+    const side = new Int8Array(runoffCount);
+    const speed = new Float32Array(runoffCount);
+    for (let i = 0; i < runoffCount; i++) {
+      u[i] = Math.random();
+      z[i] = Math.random() * l;
+      side[i] = specs.roofType === 'Single Slope' ? -1 : (i % 2 === 0 ? -1 : 1);
+      speed[i] = 0.28 + Math.random() * 0.22;
+    }
+    return { u, z, side, speed };
+  }, [l, specs.roofType]);
+
+  // Gutter flow beads: (runIdx, t along run [0..1], speed, phase)
+  const gutterFlowState = useMemo(() => {
+    const runIdx = new Int16Array(gutterFlowCount);
+    const t = new Float32Array(gutterFlowCount);
+    const speed = new Float32Array(gutterFlowCount);
+    const numRuns = Math.max(1, drainageRuns.length);
+    for (let i = 0; i < gutterFlowCount; i++) {
+      runIdx[i] = i % numRuns;
+      t[i] = Math.random();
+      speed[i] = 0.08 + Math.random() * 0.09;
+    }
+    return { runIdx, t, speed };
+  }, [drainageRuns.length]);
+
+  // Downpipe discharge droplets: (outletIdx, u in [0..1], jitterX, jitterZ, speed)
+  const spoutFlowState = useMemo(() => {
+    const outletIdx = new Int16Array(spoutFlowCount);
+    const u = new Float32Array(spoutFlowCount);
+    const jx = new Float32Array(spoutFlowCount);
+    const jz = new Float32Array(spoutFlowCount);
+    const speed = new Float32Array(spoutFlowCount);
+    const numO = Math.max(1, allOutlets.length);
+    for (let i = 0; i < spoutFlowCount; i++) {
+      outletIdx[i] = i % numO;
+      u[i] = Math.random();
+      jx[i] = (Math.random() - 0.5) * 0.04;
+      jz[i] = (Math.random() - 0.5) * 0.05;
+      speed[i] = 1.6 + Math.random() * 0.9;
+    }
+    return { outletIdx, u, jx, jz, speed };
+  }, [allOutlets.length]);
+
+  // Ground splash droplets popping up at downpipe impact points (or eave drip line when no gutters)
+  const splashState = useMemo(() => {
+    const targetIdx = new Int16Array(splashCount);
+    const u = new Float32Array(splashCount);
+    const angle = new Float32Array(splashCount);
+    const rad = new Float32Array(splashCount);
+    const peakH = new Float32Array(splashCount);
+    const speed = new Float32Array(splashCount);
+    const numO = Math.max(1, allOutlets.length);
+    for (let i = 0; i < splashCount; i++) {
+      targetIdx[i] = i % numO;
+      u[i] = Math.random();
+      angle[i] = Math.random() * Math.PI * 2;
+      rad[i] = 0.14 + Math.random() * 0.28;
+      peakH[i] = 0.09 + Math.random() * 0.16;
+      speed[i] = 1.3 + Math.random() * 1.1;
+    }
+    return { targetIdx, u, angle, rad, peakH, speed };
+  }, [allOutlets.length]);
 
   // Snow initialization
   const snowPositions = useMemo(() => {
-    const arr = new Float32Array(particleCount * 3);
-    for (let i = 0; i < particleCount; i++) {
-      arr[i * 3] = (Math.random() - 0.5) * specs.width * 3.0;
-      arr[i * 3 + 1] = Math.random() * specs.eaveHeight * 3.5;
-      arr[i * 3 + 2] = (Math.random() - 0.5) * specs.length * 2.5;
+    const arr = new Float32Array(snowCount * 3);
+    for (let i = 0; i < snowCount; i++) {
+      arr[i * 3] = (Math.random() - 0.5) * w * 3.0;
+      arr[i * 3 + 1] = Math.random() * h * 3.5;
+      arr[i * 3 + 2] = (Math.random() - 0.5) * l * 2.5;
     }
     return arr;
-  }, [specs.width, specs.length, specs.eaveHeight]);
+  }, [w, l, h]);
 
   const snowVelocities = useMemo(() => {
-    const arr = new Float32Array(particleCount);
-    for (let i = 0; i < particleCount; i++) {
+    const arr = new Float32Array(snowCount);
+    for (let i = 0; i < snowCount; i++) {
       arr[i] = 1.2 + Math.random() * 1.5;
     }
     return arr;
   }, []);
 
-  useFrame((state, delta) => {
+  useFrame((state, rawDelta) => {
+    const delta = Math.min(rawDelta, 0.05);
     const time = state.clock.getElapsedTime();
 
-    // Rain Animation
-    if (weatherType === 'rain' || weatherType === 'storm') {
-      if (rainRef.current) {
-        const geo = rainRef.current.geometry;
-        const posAttr = geo.attributes.position;
-        const arr = posAttr.array as Float32Array;
-        const speedMultiplier = weatherType === 'storm' ? 1.8 : 1.0;
-        const windDrift = weatherType === 'storm' ? 4.0 : 0.5;
+    if (isRainy) {
+      const speedMult = isStorm ? 1.55 : 1.0;
+      const windDriftX = isStorm ? 3.8 : 0.6;
+      const rainTiltZ = -Math.atan2(windDriftX, 15.0 * speedMult);
+      const maxY = h * 2.8 + 6;
+      const spanX = w * 2.4;
+      const spanZ = l * 2.2;
 
-        for (let i = 0; i < particleCount; i++) {
-          arr[i * 3 + 1] -= rainVelocities[i] * delta * speedMultiplier; // Fall downward
-          arr[i * 3] += windDrift * delta; // Wind drift
+      // 1. Falling Sky Rain Streaks (strict tip-level watertight roof & ridge collision — zero infiltration!)
+      const rainMesh = rainInstRef.current;
+      const roofPeakH = specs.roofProfile === 'Standard' ? 0.020 : 0.032;
+      if (rainMesh) {
+        const { pos, vel } = rainState;
+        const streakScaleY = isStorm ? 1.45 : 1.0;
+        const streakHalfLen = 0.24 * streakScaleY;
+        const streakHalfY = streakHalfLen * Math.cos(rainTiltZ);
+        // Bottom tip is shifted horizontally along +X when tilted by negative rainTiltZ
+        const tipShiftX = -streakHalfLen * Math.sin(rainTiltZ);
+        const ridgeApexY = getShedRoofSurfaceY(specs, 0).y;
 
-          // Reset when hitting ground
-          if (arr[i * 3 + 1] < -0.1) {
-            arr[i * 3 + 1] = specs.eaveHeight * 3.0 + Math.random() * 5.0;
-            arr[i * 3] = (Math.random() - 0.5) * specs.width * 3.0 - (weatherType === 'storm' ? 4.0 : 0.0);
-            arr[i * 3 + 2] = (Math.random() - 0.5) * specs.length * 2.5;
+        const isPointOverRoof = (px: number, lz: number) => {
+          if (irregVerts) {
+            return (
+              pointInPolygon2D(px, lz, irregVerts) ||
+              pointInPolygon2D(px + 0.18, lz, irregVerts) ||
+              pointInPolygon2D(px - 0.18, lz, irregVerts) ||
+              pointInPolygon2D(px, lz + 0.18, irregVerts) ||
+              pointInPolygon2D(px, lz - 0.18, irregVerts)
+            );
+          }
+          return Math.abs(px) <= w / 2 + 0.30 && lz >= -0.22 && lz <= l + 0.22;
+        };
+
+        for (let i = 0; i < rainCount; i++) {
+          let x = pos[i * 3] + windDriftX * delta;
+          let y = pos[i * 3 + 1] - vel[i] * delta * speedMult;
+          let z = pos[i * 3 + 2];
+
+          const localZ = z + l / 2;
+          const xBot = x + tipShiftX;
+          const xTop = x - tipShiftX;
+          let hitCenterY = streakHalfY + 0.02;
+
+          if (hasRoof) {
+            const overCenter = isPointOverRoof(x, localZ);
+            const overBot = isPointOverRoof(xBot, localZ);
+            const overTop = isPointOverRoof(xTop, localZ);
+            if (overCenter || overBot || overTop) {
+              // Evaluate highest roof surface across the streak's horizontal span (including exact ridge peak if straddling x=0)
+              let maxRoofY = Math.max(
+                getShedRoofSurfaceY(specs, x).y,
+                getShedRoofSurfaceY(specs, xBot).y,
+                getShedRoofSurfaceY(specs, xTop).y
+              );
+              const nearRidge =
+                specs.roofType !== 'Single Slope' &&
+                (Math.min(x, xBot, xTop) <= 0.42 && Math.max(x, xBot, xTop) >= -0.42);
+              if (nearRidge) {
+                maxRoofY = Math.max(maxRoofY, ridgeApexY + 0.045);
+              }
+              hitCenterY = maxRoofY + roofPeakH + streakHalfY + 0.06;
+            }
+          }
+
+          if (y <= hitCenterY) {
+            y = maxY - Math.random() * 3.5;
+            x = (Math.random() - 0.5) * spanX - (isStorm ? 2.5 : 0);
+            z = (Math.random() - 0.5) * spanZ;
+          }
+
+          pos[i * 3] = x;
+          pos[i * 3 + 1] = y;
+          pos[i * 3 + 2] = z;
+
+          _rainDummy.position.set(x, y, z);
+          _rainDummy.rotation.set(0, 0, rainTiltZ);
+          _rainDummy.scale.set(1, streakScaleY, 1);
+          _rainDummy.updateMatrix();
+          rainMesh.setMatrixAt(i, _rainDummy.matrix);
+        }
+        rainMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      // 2. Roof Sheet Runoff Streams (emerging cleanly below the ridge cap drip lip, never crossing or infiltrating the ridge!)
+      const runoffMesh = runoffInstRef.current;
+      if (runoffMesh && hasRoof) {
+        const overhang = hasGutters ? 0.08 : 0.48;
+        const ridgeClearance = 0.42; // Strictly outside the 340mm ridge cap wings + half runoff bar so zero water pokes through the ridge
+        const { u, z, side, speed } = runoffState;
+        for (let i = 0; i < runoffCount; i++) {
+          let nextU = u[i] + speed[i] * delta * (0.7 + 0.8 * u[i]) * speedMult;
+          let localZ = z[i];
+          if (nextU >= 1.0) {
+            nextU -= 1.0;
+            localZ = Math.random() * l;
+            z[i] = localZ;
+          }
+          u[i] = nextU;
+
+          // Determine exact x interval on the roof at localZ (respecting irregular boundaries & ridge clearance!)
+          let xStart = side[i] < 0 ? -ridgeClearance : ridgeClearance;
+          let xEnd = side[i] < 0 ? -(w / 2 + overhang) : w / 2 + overhang;
+          if (specs.roofType === 'Single Slope') {
+            xStart = w / 2 - 0.28;
+            xEnd = -(w / 2 + overhang);
+          }
+
+          let valid = true;
+          if (irregVerts) {
+            const ivs = getPolygonXIntervalsAtZ(irregVerts, localZ);
+            if (ivs.length === 0) {
+              valid = false;
+            } else {
+              const iv = ivs[i % ivs.length];
+              if (specs.roofType === 'Single Slope') {
+                xStart = iv[1] - 0.28;
+                xEnd = iv[0] - overhang;
+              } else if (side[i] < 0) {
+                if (iv[0] >= -ridgeClearance - 0.25) {
+                  valid = false;
+                } else {
+                  xStart = Math.min(-ridgeClearance, iv[1] - 0.18);
+                  xEnd = iv[0] - overhang;
+                }
+              } else {
+                if (iv[1] <= ridgeClearance + 0.25) {
+                  valid = false;
+                } else {
+                  xStart = Math.max(ridgeClearance, iv[0] + 0.18);
+                  xEnd = iv[1] + overhang;
+                }
+              }
+            }
+          }
+
+          if (!valid || Math.abs(xEnd - xStart) < 0.25) {
+            _rainDummy.position.set(0, -50, 0);
+            _rainDummy.scale.set(0.001, 0.001, 0.001);
+            _rainDummy.updateMatrix();
+            runoffMesh.setMatrixAt(i, _rainDummy.matrix);
+            continue;
+          }
+
+          // Final 8% of u curves smoothly over the eave lip into the gutter (or falls if no gutter)
+          if (nextU <= 0.92) {
+            const sNorm = nextU / 0.92;
+            const px = xStart + (xEnd - xStart) * sNorm;
+            const surf = getShedRoofSurfaceY(specs, px);
+            const rotZ = xEnd < xStart ? surf.slopeAngle : -surf.slopeAngle;
+            _rainDummy.position.set(px, surf.y + roofPeakH + 0.012, localZ);
+            _rainDummy.rotation.set(0, 0, rotZ);
+            const stretch = 0.65 + 0.85 * sNorm;
+            _rainDummy.scale.set(stretch, 1, 1);
+          } else {
+            const dropU = (nextU - 0.92) / 0.08;
+            const surf = getShedRoofSurfaceY(specs, xEnd);
+            const dir = xEnd < xStart ? -1 : 1;
+            const dropDist = hasGutters ? 0.14 : Math.max(1.5, surf.y - 0.05);
+            const px = xEnd + dir * (hasGutters ? 0.06 * dropU : 0.16 * dropU);
+            const py = surf.y + roofPeakH - dropDist * dropU * dropU;
+            _rainDummy.position.set(px, Math.max(0.02, py), localZ);
+            _rainDummy.rotation.set(0, 0, Math.PI / 2);
+            _rainDummy.scale.set(hasGutters ? 0.55 : 1.15, 0.9, 0.85);
+          }
+          _rainDummy.updateMatrix();
+          runoffMesh.setMatrixAt(i, _rainDummy.matrix);
+        }
+        runoffMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      // 3. Gutter Water Flow converging horizontally toward each Downpipe Drainage Hole
+      const gutterMesh = gutterFlowInstRef.current;
+      if (gutterMesh && hasGutters && drainageRuns.length > 0) {
+        const { runIdx, t, speed } = gutterFlowState;
+        for (let i = 0; i < gutterFlowCount; i++) {
+          const run = drainageRuns[runIdx[i] % drainageRuns.length];
+          if (!run) continue;
+          let curT = t[i];
+          // Find nearest downpipe outlet along this gutter run and flow directly toward it
+          let targetT = 0.5;
+          let bestDist = Infinity;
+          for (let k = 0; k < run.outlets.length; k++) {
+            const d = Math.abs(run.outlets[k].t - curT);
+            if (d < bestDist) {
+              bestDist = d;
+              targetT = run.outlets[k].t;
+            }
+          }
+          const dir = targetT >= curT ? 1 : -1;
+          const stepT = (speed[i] * speedMult * delta) / Math.max(1, run.len * 0.25);
+          if (bestDist <= stepT + 0.012) {
+            curT = Math.random();
+          } else {
+            curT = Math.max(0.01, Math.min(0.99, curT + dir * stepT));
+          }
+          t[i] = curT;
+
+          const gx = run.ax + (run.bx - run.ax) * curT;
+          const gz = run.az + (run.bz - run.az) * curT;
+          const gutterYAtT = run.gutterYA + (run.gutterYB - run.gutterYA) * curT;
+          const holeDip = bestDist < 0.025 ? (1 - bestDist / 0.025) * 0.065 : 0;
+          const gy = gutterYAtT - 0.055 - holeDip + Math.sin(time * 9 + i) * 0.008;
+
+          _rainDummy.position.set(gx, gy, gz);
+          _rainDummy.rotation.set(0, run.angleY, run.pitchAngle);
+          _rainDummy.scale.set(1.8, 0.55, 0.95);
+          _rainDummy.updateMatrix();
+          gutterMesh.setMatrixAt(i, _rainDummy.matrix);
+        }
+        gutterMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      // 4. Downpipe Discharge Streams arcing out of every hollow 45° kick-out shoe to the ground
+      const spoutMesh = spoutFlowInstRef.current;
+      if (spoutMesh && hasDownPipes && allOutlets.length > 0) {
+        const { outletIdx, u, jx, jz, speed } = spoutFlowState;
+        const vOut = isStorm ? 0.165 : 0.125;
+        for (let i = 0; i < spoutFlowCount; i++) {
+          const o = allOutlets[outletIdx[i] % allOutlets.length];
+          let nextU = u[i] + speed[i] * delta * speedMult;
+          if (nextU >= 1.0) nextU -= 1.0;
+          u[i] = nextU;
+
+          // Parabolic gravity arc from open chute mouth down to ground level
+          const px = o.mouthX + o.nx * vOut * nextU + jx[i] * (0.4 + nextU);
+          const pz = o.mouthZ + o.nz * vOut * nextU + jz[i] * (0.4 + nextU);
+          const py = Math.max(0.015, (o.mouthY + 0.06) * (1 - nextU * nextU));
+          const pitchTilt = Math.atan2(vOut, Math.max(0.05, 2 * (o.mouthY + 0.06) * nextU));
+
+          _rainDummy.position.set(px, py, pz);
+          _rainDummy.rotation.set(o.nz * pitchTilt, 0, -o.nx * pitchTilt);
+          _rainDummy.scale.set(1, 0.75 + 0.55 * nextU, 1);
+          _rainDummy.updateMatrix();
+          spoutMesh.setMatrixAt(i, _rainDummy.matrix);
+        }
+        spoutMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      // 5. Ground Impact Splash Droplets & Concentric Expanding Ripple Rings at every Downpipe Outlet
+      const splashMesh = splashInstRef.current;
+      if (splashMesh && hasDownPipes && allOutlets.length > 0) {
+        const { targetIdx, u, angle, rad, peakH, speed } = splashState;
+        const impactDist = isStorm ? 0.165 : 0.125;
+        for (let i = 0; i < splashCount; i++) {
+          const o = allOutlets[targetIdx[i] % allOutlets.length];
+          let nextU = u[i] + speed[i] * delta * speedMult;
+          if (nextU >= 1.0) nextU -= 1.0;
+          u[i] = nextU;
+
+          const baseX = o.mouthX + o.nx * impactDist;
+          const baseZ = o.mouthZ + o.nz * impactDist;
+          const dist = rad[i] * nextU * (isStorm ? 1.25 : 1.0);
+          const bounceY = Math.max(0.01, 4 * peakH[i] * nextU * (1 - nextU));
+          const sx = baseX + Math.cos(angle[i]) * dist;
+          const sz = baseZ + Math.sin(angle[i]) * dist;
+          const sc = Math.max(0.15, 1.0 - nextU * 0.75);
+
+          _rainDummy.position.set(sx, bounceY, sz);
+          _rainDummy.rotation.set(0, 0, 0);
+          _rainDummy.scale.set(sc, sc, sc);
+          _rainDummy.updateMatrix();
+          splashMesh.setMatrixAt(i, _rainDummy.matrix);
+        }
+        splashMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      const rippleMesh = rippleInstRef.current;
+      if (rippleMesh && hasDownPipes && allOutlets.length > 0) {
+        const impactDist = isStorm ? 0.165 : 0.125;
+        let rIdx = 0;
+        for (let oIdx = 0; oIdx < allOutlets.length; oIdx++) {
+          const o = allOutlets[oIdx];
+          const ix = o.mouthX + o.nx * impactDist;
+          const iz = o.mouthZ + o.nz * impactDist;
+          for (let ring = 0; ring < 3; ring++) {
+            const phase = (time * (isStorm ? 1.55 : 1.05) + ring / 3 + oIdx * 0.19) % 1;
+            const sc = 0.65 + phase * (isStorm ? 4.4 : 3.4);
+            _rainDummy.position.set(ix, 0.016 + ring * 0.001, iz);
+            _rainDummy.rotation.set(0, 0, 0);
+            _rainDummy.scale.set(sc, 1, sc);
+            _rainDummy.updateMatrix();
+            rippleMesh.setMatrixAt(rIdx++, _rainDummy.matrix);
           }
         }
-        posAttr.needsUpdate = true;
+        rippleMesh.instanceMatrix.needsUpdate = true;
       }
     }
 
@@ -1387,62 +3130,121 @@ function WeatherEffects({ weatherType, specs }: { weatherType: string; specs: Pr
         const geo = snowRef.current.geometry;
         const posAttr = geo.attributes.position;
         const arr = posAttr.array as Float32Array;
-
-        for (let i = 0; i < particleCount; i++) {
-          arr[i * 3 + 1] -= snowVelocities[i] * delta; // Fall slower
-          arr[i * 3] += Math.sin(time + i) * delta * 0.4; // Soft floating drift
+        for (let i = 0; i < snowCount; i++) {
+          arr[i * 3 + 1] -= snowVelocities[i] * delta;
+          arr[i * 3] += Math.sin(time + i) * delta * 0.4;
           arr[i * 3 + 2] += Math.cos(time * 0.5 + i) * delta * 0.2;
-
-          // Reset when hitting ground
           if (arr[i * 3 + 1] < -0.1) {
-            arr[i * 3 + 1] = specs.eaveHeight * 3.0 + Math.random() * 3.0;
-            arr[i * 3] = (Math.random() - 0.5) * specs.width * 3.0;
-            arr[i * 3 + 2] = (Math.random() - 0.5) * specs.length * 2.5;
+            arr[i * 3 + 1] = h * 3.0 + Math.random() * 3.0;
+            arr[i * 3] = (Math.random() - 0.5) * w * 3.0;
+            arr[i * 3 + 2] = (Math.random() - 0.5) * l * 2.5;
           }
         }
         posAttr.needsUpdate = true;
       }
     }
 
-    // Wind streaks rotation and drift (Storm)
+    // Wind streaks drift (Storm)
     if (weatherType === 'storm' && windRef.current) {
       windRef.current.position.x += delta * 25.0;
-      if (windRef.current.position.x > specs.width * 1.5) {
-        windRef.current.position.x = -specs.width * 1.5;
+      if (windRef.current.position.x > w * 1.5) {
+        windRef.current.position.x = -w * 1.5;
       }
     }
   });
 
   return (
     <group>
-      {/* Rain Particle System */}
-      {(weatherType === 'rain' || weatherType === 'storm') && (
-        <points ref={rainRef}>
-          <bufferGeometry>
-            <bufferAttribute
-              attach="attributes-position"
-              args={[rainPositions, 3]}
-            />
-          </bufferGeometry>
-          <pointsMaterial
-            color="#a5f3fc"
-            size={0.12}
-            transparent
-            opacity={weatherType === 'storm' ? 0.75 : 0.5}
-            sizeAttenuation
-            depthWrite={false}
+      {/* 1. Falling Sky Rain Streaks (with Roof Surface Collision) */}
+      {isRainy && (
+        <instancedMesh
+          ref={rainInstRef}
+          args={[waterAssets.rainGeo, waterAssets.rainMat, rainCount]}
+          frustumCulled={false}
+          dispose={null}
+        />
+      )}
+
+      {/* 2–5. Shed-Aligned Natural Rainwater Drainage Flow (Roof -> Gutter -> Downpipe -> Ground) */}
+      {isRainy && hasRoof && (
+        <group position={[0, 0, -l / 2]}>
+          {/* 2. Roof Slope Runoff Rivulets */}
+          <instancedMesh
+            ref={runoffInstRef}
+            args={[waterAssets.runoffGeo, waterAssets.runoffMat, runoffCount]}
+            frustumCulled={false}
+            dispose={null}
           />
-        </points>
+
+          {/* 3. Standing & Flowing Water Inside Active Eave Gutters */}
+          {hasGutters && drainageRuns.length > 0 && (
+            <group>
+              {drainageRuns.map((run) => {
+                const slopedLen = Math.hypot(run.len, run.gutterYB - run.gutterYA);
+                return (
+                  <mesh
+                    key={`gutter_water_level_${run.id}`}
+                    position={[(run.ax + run.bx) / 2, run.gutterY - 0.068, (run.az + run.bz) / 2]}
+                    rotation={[0, run.angleY, run.pitchAngle]}
+                    material={waterAssets.gutterStreamMat}
+                    dispose={null}
+                  >
+                    <boxGeometry args={[Math.max(0.1, slopedLen - 0.05), 0.032, 0.18]} />
+                  </mesh>
+                );
+              })}
+              <instancedMesh
+                ref={gutterFlowInstRef}
+                args={[waterAssets.beadGeo, waterAssets.spoutStreamMat, gutterFlowCount]}
+                frustumCulled={false}
+                dispose={null}
+              />
+            </group>
+          )}
+
+          {/* 4 & 5. Downpipe Discharge Parabolic Water Jets, Splash Droplets, Expanding Ripples & Wet Ground Puddles */}
+          {hasDownPipes && allOutlets.length > 0 && (
+            <group>
+              {spoutArcTubes.map((arc, idx) => (
+                <React.Fragment key={`spout_arc_${idx}`}>
+                  <mesh geometry={arc.geo} material={waterAssets.spoutStreamMat} dispose={null} />
+                  <mesh
+                    position={[arc.impactX, 0.012, arc.impactZ]}
+                    geometry={waterAssets.puddleGeo}
+                    material={waterAssets.puddleMat}
+                    scale={[isStorm ? 1.35 : 1.0, 1, isStorm ? 1.35 : 1.0]}
+                    dispose={null}
+                  />
+                </React.Fragment>
+              ))}
+              <instancedMesh
+                ref={spoutFlowInstRef}
+                args={[waterAssets.spoutDropGeo, waterAssets.spoutStreamMat, spoutFlowCount]}
+                frustumCulled={false}
+                dispose={null}
+              />
+              <instancedMesh
+                ref={splashInstRef}
+                args={[waterAssets.splashGeo, waterAssets.splashMat, splashCount]}
+                frustumCulled={false}
+                dispose={null}
+              />
+              <instancedMesh
+                ref={rippleInstRef}
+                args={[waterAssets.rippleGeo, waterAssets.splashMat, rippleCount]}
+                frustumCulled={false}
+                dispose={null}
+              />
+            </group>
+          )}
+        </group>
       )}
 
       {/* Snow Particle System */}
       {weatherType === 'snow' && (
         <points ref={snowRef}>
           <bufferGeometry>
-            <bufferAttribute
-              attach="attributes-position"
-              args={[snowPositions, 3]}
-            />
+            <bufferAttribute attach="attributes-position" args={[snowPositions, 3]} />
           </bufferGeometry>
           <pointsMaterial
             color="#ffffff"
@@ -1457,12 +3259,12 @@ function WeatherEffects({ weatherType, specs }: { weatherType: string; specs: Pr
 
       {/* Wind Streaks (Storm) */}
       {weatherType === 'storm' && (
-        <group ref={windRef} position={[-specs.width, specs.eaveHeight, 0]}>
+        <group ref={windRef} position={[-w, h, 0]}>
           {Array.from({ length: 8 }).map((_, i) => {
-            const rx = (Math.random() - 0.5) * specs.width;
-            const ry = Math.random() * specs.eaveHeight;
-            const rz = (Math.random() - 0.5) * specs.length;
-            const len = 4 + Math.random() * 6;
+            const rx = ((i * 37) % 100 / 100 - 0.5) * w;
+            const ry = ((i * 53) % 100 / 100) * h;
+            const rz = ((i * 71) % 100 / 100 - 0.5) * l;
+            const len = 4 + (i % 4) * 1.5;
             return (
               <mesh key={i} position={[rx, ry, rz]} rotation={[0, 0, 0.1]}>
                 <boxGeometry args={[len, 0.02, 0.02]} />
@@ -1515,13 +3317,14 @@ function getWallProfilePoints(wSheet: number, profileType: string, isLast?: bool
     // Standard wave profile
     const stdPitch = 0.076;
     const stdHeight = 0.018;
-    const totalSteps = 200;
+    const totalSteps = Math.max(200, Math.ceil((wSheet / stdPitch) * 16));
     for (let s = 1; s <= totalSteps; s++) {
       const xVal = (s / totalSteps) * wSheet;
       const yVal = ((Math.sin((xVal / stdPitch) * Math.PI * 2 - Math.PI / 2) + 1) / 2) * stdHeight;
       points.push({ x: xVal, y: yVal });
     }
   } else {
+    const reqPeaks = Math.max(numPeaks, Math.ceil(wSheet / pitch) + 2);
     const slopeW = (peakBaseW - peakTopW) / 2;
     const shortLegLen = 0.0181; // 18.1mm
     const stdLegLen = 0.0351;  // 35.1mm
@@ -1540,7 +3343,7 @@ function getWallProfilePoints(wSheet: number, profileType: string, isLast?: bool
     // Vertical step UP of 3mm to peakHeight
     points.push({ x: currentX, y: peakHeight });
 
-    for (let k = 0; k < numPeaks; k++) {
+    for (let k = 0; k < reqPeaks; k++) {
       if (k === 0) {
         // Top flat
         currentX += peakTopW;
@@ -1563,7 +3366,7 @@ function getWallProfilePoints(wSheet: number, profileType: string, isLast?: bool
         points.push({ x: currentX, y: 0 });
       }
 
-      if (k < numPeaks - 1) {
+      if (k < reqPeaks - 1) {
         // Minor ribs in the pan
         const ribH3D = 0.0035;
         
@@ -1761,24 +3564,251 @@ interface WallSubSheetComponentProps {
   color: string;
   specs: ProjectSpecs;
   panelColors: Record<string, string>;
-  handlePanelClick: (e: any, key: string, color: string, type: 'wall' | 'roof') => void;
+  handlePanelClick: (
+    e: any,
+    key: string,
+    color: string,
+    type: 'wall' | 'roof',
+    meta?: { lengthM?: number; widthM?: number; isSkylight?: boolean; isVentSheet?: boolean }
+  ) => void;
 }
 
-let cachedBubbleInsulationTexture: THREE.CanvasTexture | null = null;
+const PROFILE_SHEET_INTERIOR_RAL7035 = '#d3d3d3'; // RAL 7035 Light Grey interior-facing backer coat
 
-function getBubbleInsulationTexture(): THREE.CanvasTexture {
-  if (cachedBubbleInsulationTexture) return cachedBubbleInsulationTexture;
+/**
+ * Extracts exact geometric horizontal centers of every main corrugated crest plateau (so roof & turbo screws sit dead-center on crests).
+ */
+function getProfileCrestCenters(pts: { x: number; y: number }[], wSheet: number): { x: number; y: number }[] {
+  const crests: { x: number; y: number }[] = [];
+  if (pts.length < 3) {
+    return [{ x: wSheet * 0.15, y: 0.03 }, { x: wSheet * 0.5, y: 0.03 }, { x: wSheet * 0.85, y: 0.03 }];
+  }
+  const maxY = pts.reduce((m, p) => Math.max(m, p.y), 0);
+  const crestThresh = Math.max(0.012, maxY - 0.0025);
+  let i = 0;
+  while (i < pts.length) {
+    if (pts[i].y >= crestThresh) {
+      let j = i;
+      let peakY = pts[i].y;
+      while (j + 1 < pts.length && pts[j + 1].y >= crestThresh) {
+        j++;
+        if (pts[j].y > peakY) peakY = pts[j].y;
+      }
+      const midX = (pts[i].x + pts[j].x) * 0.5;
+      if (midX >= 0.008 && midX <= wSheet - 0.008) {
+        if (crests.length === 0 || Math.abs(midX - crests[crests.length - 1].x) > 0.035) {
+          crests.push({ x: midX, y: peakY });
+        }
+      }
+      i = j + 1;
+    } else {
+      i++;
+    }
+  }
+  if (crests.length === 0) {
+    crests.push({ x: wSheet * 0.15, y: maxY || 0.03 }, { x: wSheet * 0.5, y: maxY || 0.03 }, { x: wSheet * 0.85, y: maxY || 0.03 });
+  }
+  return crests;
+}
 
+/**
+ * Extracts exact wall-cladding-pitch fastener positions (centered in corrugated valleys/pans) matching wall cladding screw rows 1:1.
+ */
+function getProfileCladdingScrewCenters(
+  pts: { x: number; y: number }[],
+  wSheet: number,
+  profileType: string
+): { x: number; y: number }[] {
+  const isTrapezoidal = profileType === '6v Profile' || profileType === '7v Profile';
+  const crests = getProfileCrestCenters(pts, wSheet);
+  const evalProfileYAt = (xTarget: number) => {
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if ((xTarget >= a.x && xTarget <= b.x) || (xTarget >= b.x && xTarget <= a.x)) {
+        const dx = b.x - a.x;
+        if (Math.abs(dx) < 1e-7) return a.y;
+        return a.y + ((xTarget - a.x) / dx) * (b.y - a.y);
+      }
+    }
+    return 0;
+  };
+
+  if (isTrapezoidal && crests.length >= 2) {
+    // Wall cladding fastens in the dead center of every 2nd pan (between adjacent main crests, pitch = 396mm)
+    const panCenters: { x: number; y: number }[] = [];
+    for (let k = 0; k < crests.length - 1; k += 2) {
+      const midX = (crests[k].x + crests[k + 1].x) * 0.5;
+      if (midX >= 0.025 && midX <= wSheet - 0.025) {
+        panCenters.push({ x: midX, y: evalProfileYAt(midX) });
+      }
+    }
+    if (panCenters.length > 0) return panCenters;
+  }
+
+  // Standard sinusoidal profile: every 4th wave valley center
+  const valleys: { x: number; y: number }[] = [];
+  const stepPitch = isTrapezoidal ? 0.396 : 0.304;
+  for (let xVal = stepPitch * 0.35; xVal <= wSheet - 0.03; xVal += stepPitch) {
+    valleys.push({ x: xVal, y: evalProfileYAt(xVal) });
+  }
+  return valleys.length > 0 ? valleys : [{ x: wSheet * 0.2, y: 0 }, { x: wSheet * 0.5, y: 0 }, { x: wSheet * 0.8, y: 0 }];
+}
+
+/**
+ * Builds a centered, high-precision 3D Self-Drilling (SD) Screw geometry along +Y:
+ * - Group 0: Color-matched PVC Snap Cap (or 6-sided Hex Flange Head when caps off) sitting on y >= 0.0025
+ * - Group 1: Black EPDM Neoprene Sealing Washer seated flush at y = [0..0.0032]
+ * - Group 2: Centered Galvanized Steel Threaded Shank descending to -shankLength with 12 visible 3D sawtooth thread ridges & self-drilling point
+ */
+function createThreadedSDScrewGeometry(hasCaps: boolean, shankLength = 0.052): THREE.BufferGeometry {
+  const prepPart = (raw: THREE.BufferGeometry): THREE.BufferGeometry => {
+    const g = raw.index ? raw.toNonIndexed() : raw.clone();
+    if (!g.attributes.normal) g.computeVertexNormals();
+    if (g.attributes.uv) g.deleteAttribute('uv');
+    raw.dispose();
+    return g;
+  };
+
+  // Group 0: PVC Cap or Hex Washer Flange Head (centered on X=0, Z=0)
+  let headGeo: THREE.BufferGeometry;
+  if (hasCaps) {
+    const capPts = [
+      new THREE.Vector2(0.0, 0.0026),
+      new THREE.Vector2(0.0152, 0.0026),
+      new THREE.Vector2(0.0152, 0.0112),
+      new THREE.Vector2(0.0132, 0.0132),
+      new THREE.Vector2(0.0, 0.0138),
+    ];
+    headGeo = prepPart(new THREE.LatheGeometry(capPts, 12));
+  } else {
+    const hex = new THREE.CylinderGeometry(0.0082, 0.0082, 0.0082, 6);
+    hex.translate(0, 0.0076, 0);
+    const flange = new THREE.CylinderGeometry(0.0124, 0.0128, 0.0024, 12);
+    flange.translate(0, 0.0038, 0);
+    const mergedHead = mergeGeometries([prepPart(hex), prepPart(flange)], false);
+    headGeo = mergedHead || prepPart(new THREE.CylinderGeometry(0.0085, 0.0085, 0.0085, 6));
+  }
+
+  // Group 1: Black EPDM Neoprene Sealing Washer flush with sheet surface at y = 0
+  const washerRaw = new THREE.CylinderGeometry(0.0144, 0.0148, 0.0032, 12);
+  washerRaw.translate(0, 0.0016, 0);
+  const washerGeo = prepPart(washerRaw);
+
+  // Group 2: Centered 3D Threaded Steel Shank with crisp sawtooth thread ridges + self-drilling flute point
+  const threadPts: THREE.Vector2[] = [];
+  const tipY = -Math.max(0.028, shankLength);
+  const threadStartY = -0.0032;
+  const threadEndY = tipY + 0.0095;
+  const threadPitch = 0.0031; // 3.1mm crisp visible thread pitch
+  const rMajor = 0.0046;
+  const rMinor = 0.0025;
+
+  // Tip at bottom
+  threadPts.push(new THREE.Vector2(0.0002, tipY));
+  // Self-drilling flute taper
+  threadPts.push(new THREE.Vector2(0.0034, tipY + 0.0045));
+  threadPts.push(new THREE.Vector2(rMinor, threadEndY));
+
+  // Crisp 3D thread ridges ascending up to under-washer neck
+  const numThreads = Math.max(5, Math.floor((threadStartY - threadEndY) / threadPitch));
+  for (let i = 0; i < numThreads; i++) {
+    const y0 = threadEndY + i * threadPitch;
+    const yPeak = y0 + threadPitch * 0.45;
+    const yTop = Math.min(threadStartY, y0 + threadPitch);
+    threadPts.push(new THREE.Vector2(rMajor, yPeak));
+    threadPts.push(new THREE.Vector2(rMinor, yTop));
+  }
+  // Smooth neck entering washer
+  threadPts.push(new THREE.Vector2(0.0034, 0.0008));
+  threadPts.push(new THREE.Vector2(0.0, 0.0008));
+
+  const shankGeo = prepPart(new THREE.LatheGeometry(threadPts, 10));
+
+  const combined = mergeGeometries([headGeo, washerGeo, shankGeo], true);
+  headGeo.dispose();
+  washerGeo.dispose();
+  shankGeo.dispose();
+  if (!combined) {
+    return new THREE.CylinderGeometry(0.014, 0.014, 0.01, 10);
+  }
+  combined.computeBoundingBox();
+  combined.computeBoundingSphere();
+  return combined;
+}
+
+function applyDualFinishGroupsByAxis(
+  geom: THREE.BufferGeometry,
+  axis: 'x' | 'y' | 'z',
+  interiorNormalSign: 1 | -1
+): THREE.BufferGeometry {
+  const posAttr = geom.attributes.position;
+  if (!posAttr || posAttr.count < 3) return geom;
+
+  const extIndices: number[] = [];
+  const intIndices: number[] = [];
+
+  const ax = new THREE.Vector3();
+  const bx = new THREE.Vector3();
+  const cx = new THREE.Vector3();
+  const ab = new THREE.Vector3();
+  const ac = new THREE.Vector3();
+  const triNormal = new THREE.Vector3();
+
+  const indexAttr = geom.index;
+  const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = indexAttr ? indexAttr.getX(t * 3) : t * 3;
+    const i1 = indexAttr ? indexAttr.getX(t * 3 + 1) : t * 3 + 1;
+    const i2 = indexAttr ? indexAttr.getX(t * 3 + 2) : t * 3 + 2;
+
+    ax.fromBufferAttribute(posAttr, i0);
+    bx.fromBufferAttribute(posAttr, i1);
+    cx.fromBufferAttribute(posAttr, i2);
+    ab.subVectors(bx, ax);
+    ac.subVectors(cx, ax);
+    triNormal.crossVectors(ab, ac);
+
+    const lenSq = triNormal.lengthSq();
+    const comp = axis === 'x' ? triNormal.x : axis === 'z' ? triNormal.z : triNormal.y;
+    const isInterior = lenSq > 1e-12 && (interiorNormalSign > 0 ? comp > 1e-6 : comp < -1e-6);
+
+    if (isInterior) {
+      intIndices.push(i0, i1, i2);
+    } else {
+      extIndices.push(i0, i1, i2);
+    }
+  }
+
+  geom.clearGroups();
+  geom.setIndex([...extIndices, ...intIndices]);
+  if (extIndices.length > 0) {
+    geom.addGroup(0, extIndices.length, 0);
+  }
+  if (intIndices.length > 0) {
+    geom.addGroup(extIndices.length, intIndices.length, 1);
+  }
+  return geom;
+}
+
+function applyDualFinishGroups(geom: THREE.BufferGeometry, interiorNormalYSign: 1 | -1): THREE.BufferGeometry {
+  return applyDualFinishGroupsByAxis(geom, 'y', interiorNormalYSign);
+}
+
+function createSilverBubbleInsulationTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
   canvas.height = 256;
   const ctx = canvas.getContext('2d');
   if (ctx) {
+    // Reflective metallic silver aluminum-foil base
     const bgGrad = ctx.createLinearGradient(0, 0, 256, 256);
-    bgGrad.addColorStop(0, '#f8fafc');
-    bgGrad.addColorStop(0.3, '#e2e8f0');
-    bgGrad.addColorStop(0.7, '#cbd5e1');
-    bgGrad.addColorStop(1, '#94a3b8');
+    bgGrad.addColorStop(0.0, '#d8dee6');
+    bgGrad.addColorStop(0.28, '#eef2f6');
+    bgGrad.addColorStop(0.55, '#b8c1cc');
+    bgGrad.addColorStop(0.8, '#d4dbe3');
+    bgGrad.addColorStop(1.0, '#a3adb8');
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, 256, 256);
 
@@ -1787,23 +3817,23 @@ function getBubbleInsulationTexture(): THREE.CanvasTexture {
     for (let x = spacing / 2; x < 256; x += spacing) {
       for (let y = spacing / 2; y < 256; y += spacing) {
         ctx.beginPath();
-        ctx.arc(x + 0.5, y + 0.5, radius + 0.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#64748b';
+        ctx.arc(x + 0.6, y + 0.6, radius + 0.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#7b8591';
         ctx.fill();
 
         const bGrad = ctx.createRadialGradient(x - 2, y - 2, 0.5, x, y, radius);
-        bGrad.addColorStop(0, '#ffffff');
-        bGrad.addColorStop(0.5, '#f1f5f9');
-        bGrad.addColorStop(0.85, '#cbd5e1');
-        bGrad.addColorStop(1, '#94a3b8');
+        bGrad.addColorStop(0.0, '#ffffff');
+        bGrad.addColorStop(0.32, '#e4e9ef');
+        bGrad.addColorStop(0.7, '#bfc7d1');
+        bGrad.addColorStop(1.0, '#8d97a3');
         ctx.beginPath();
         ctx.arc(x, y, radius, 0, Math.PI * 2);
         ctx.fillStyle = bGrad;
         ctx.fill();
 
         ctx.beginPath();
-        ctx.arc(x - 1.8, y - 1.8, 1.2, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+        ctx.arc(x - 1.8, y - 1.8, 1.35, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
         ctx.fill();
       }
     }
@@ -1813,45 +3843,1045 @@ function getBubbleInsulationTexture(): THREE.CanvasTexture {
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(4, 4);
-  cachedBubbleInsulationTexture = tex;
   return tex;
 }
 
-function useBubbleInsulationTexture() {
-  return useMemo(() => getBubbleInsulationTexture(), []);
-}
+function createRollingShutterTextures(): { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture } {
+  const width = 256;
+  const height = 512;
+  const slats = 16;
+  const slatH = height / slats;
 
-let cachedBubbleInsulationMaterial: THREE.MeshStandardMaterial | null = null;
-function getBubbleInsulationMaterial(): THREE.MeshStandardMaterial {
-  if (cachedBubbleInsulationMaterial) return cachedBubbleInsulationMaterial;
-  const tex = getBubbleInsulationTexture();
-  cachedBubbleInsulationMaterial = new THREE.MeshStandardMaterial({
-    color: '#f8fafc',
-    metalness: 0.88,
-    roughness: 0.18,
-    map: tex,
-    bumpMap: tex,
-    bumpScale: 0.03,
-    side: THREE.DoubleSide,
-    envMapIntensity: 1.5,
-  });
-  return cachedBubbleInsulationMaterial;
-}
+  const diffuseCanvas = document.createElement('canvas');
+  diffuseCanvas.width = width;
+  diffuseCanvas.height = height;
+  const ctx = diffuseCanvas.getContext('2d');
 
-const wallPanelMaterialCache = new Map<string, THREE.MeshStandardMaterial>();
-function getWallPanelMaterial(colorHex: string): THREE.MeshStandardMaterial {
-  let mat = wallPanelMaterialCache.get(colorHex);
-  if (!mat) {
-    mat = new THREE.MeshStandardMaterial({
-      color: colorHex,
-      metalness: 0.6,
-      roughness: 0.3,
-      envMapIntensity: 1.2,
-      side: THREE.DoubleSide,
-    });
-    wallPanelMaterialCache.set(colorHex, mat);
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = width;
+  bumpCanvas.height = height;
+  const bCtx = bumpCanvas.getContext('2d');
+
+  if (ctx && bCtx) {
+    for (let s = 0; s < slats; s++) {
+      const y0 = s * slatH;
+      const grad = ctx.createLinearGradient(0, y0, 0, y0 + slatH);
+      grad.addColorStop(0.0, '#64748b');
+      grad.addColorStop(0.14, '#cbd5e1');
+      grad.addColorStop(0.45, '#e2e8f0');
+      grad.addColorStop(0.75, '#94a3b8');
+      grad.addColorStop(0.92, '#475569');
+      grad.addColorStop(1.0, '#334155');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, y0, width, slatH);
+
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(0, y0 + slatH - 2, width, 2);
+
+      const bGrad = bCtx.createLinearGradient(0, y0, 0, y0 + slatH);
+      bGrad.addColorStop(0.0, '#181818');
+      bGrad.addColorStop(0.18, '#b5b5b5');
+      bGrad.addColorStop(0.5, '#ffffff');
+      bGrad.addColorStop(0.82, '#a0a0a0');
+      bGrad.addColorStop(0.95, '#242424');
+      bGrad.addColorStop(1.0, '#0a0a0a');
+      bCtx.fillStyle = bGrad;
+      bCtx.fillRect(0, y0, width, slatH);
+    }
   }
-  return mat;
+
+  const map = new THREE.CanvasTexture(diffuseCanvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+  map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(1, 2);
+
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.wrapS = THREE.RepeatWrapping;
+  bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.repeat.set(1, 2);
+
+  return { map, bumpMap };
+}
+
+function createContactShadowTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(128, 128, 24, 128, 128, 128);
+    grad.addColorStop(0, 'rgba(15, 23, 42, 0.34)');
+    grad.addColorStop(0.55, 'rgba(15, 23, 42, 0.14)');
+    grad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+interface Canvas3DResources {
+  bubbleTex: THREE.CanvasTexture;
+  bubbleMat: THREE.MeshStandardMaterial;
+  shutterTex: { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture };
+  contactShadowTex: THREE.CanvasTexture;
+  interiorRAL7035Mat: THREE.MeshStandardMaterial;
+  polycarbonateMat: THREE.MeshStandardMaterial;
+  snowMat: THREE.MeshStandardMaterial;
+  epdmWasherMat: THREE.MeshStandardMaterial;
+  screwThreadSteelMat: THREE.MeshStandardMaterial;
+  getDualSheetMaterials: (colorHex: string) => [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial];
+  getAccessoryBoxMaterials: (
+    colorHex: string,
+    ral7035FaceIndices: number[],
+    roughness?: number,
+    metalness?: number
+  ) => THREE.MeshStandardMaterial[];
+  getSDScrewGeo: (hasCaps: boolean) => THREE.BufferGeometry;
+  getSDScrewMaterials: (
+    hasCaps: boolean,
+    capColorHex: string
+  ) => [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial, THREE.MeshStandardMaterial];
+  disposeAll: () => void;
+}
+
+function createCanvas3DResources(): Canvas3DResources {
+  const bubbleTex = createSilverBubbleInsulationTexture();
+  const bubbleMat = new THREE.MeshStandardMaterial({
+    color: '#d8dfe8',
+    metalness: 0.48,
+    roughness: 0.24,
+    map: bubbleTex,
+    bumpMap: bubbleTex,
+    bumpScale: 0.032,
+    side: THREE.DoubleSide,
+  });
+
+  const shutterTex = createRollingShutterTextures();
+  const contactShadowTex = createContactShadowTexture();
+
+  // Interior-facing side of all corrugated profile sheets & accessories: RAL 7035 Light Grey (#d3d3d3)
+  const interiorRAL7035Mat = new THREE.MeshStandardMaterial({
+    color: PROFILE_SHEET_INTERIOR_RAL7035,
+    metalness: 0.35,
+    roughness: 0.44,
+    side: THREE.FrontSide,
+  });
+
+  const polycarbonateMat = new THREE.MeshStandardMaterial({
+    color: '#e0f2fe',
+    roughness: 0.12,
+    metalness: 0.1,
+    transparent: true,
+    opacity: 0.6,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+
+  const snowMat = new THREE.MeshStandardMaterial({
+    color: '#ffffff',
+    roughness: 0.9,
+    metalness: 0.0,
+  });
+
+  const epdmWasherMat = new THREE.MeshStandardMaterial({
+    color: '#111827',
+    roughness: 0.92,
+    metalness: 0.05,
+  });
+
+  const screwThreadSteelMat = new THREE.MeshStandardMaterial({
+    color: '#94a3b8',
+    roughness: 0.26,
+    metalness: 0.88,
+  });
+
+  const hexHeadSteelMat = new THREE.MeshStandardMaterial({
+    color: '#cbd5e1',
+    roughness: 0.22,
+    metalness: 0.9,
+  });
+
+  const sdScrewGeoCap = createThreadedSDScrewGeometry(true, 0.052);
+  const sdScrewGeoHex = createThreadedSDScrewGeometry(false, 0.052);
+
+  const exteriorMatPool = new Map<string, THREE.MeshStandardMaterial>();
+  const dualTuplePool = new Map<string, [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial]>();
+  const accessoryMatPool = new Map<string, THREE.MeshStandardMaterial>();
+  const accessoryBoxTuplePool = new Map<string, THREE.MeshStandardMaterial[]>();
+  const capMatPool = new Map<string, THREE.MeshStandardMaterial>();
+  const screwTuplePool = new Map<
+    string,
+    [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial, THREE.MeshStandardMaterial]
+  >();
+
+  const getDualSheetMaterials = (colorHex: string): [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial] => {
+    const key = colorHex || '#0089b6';
+    let pair = dualTuplePool.get(key);
+    if (!pair) {
+      let extMat = exteriorMatPool.get(key);
+      if (!extMat) {
+        extMat = new THREE.MeshStandardMaterial({
+          color: key,
+          metalness: 0.45,
+          roughness: 0.32,
+          side: THREE.FrontSide,
+        });
+        exteriorMatPool.set(key, extMat);
+      }
+      pair = [extMat, interiorRAL7035Mat];
+      dualTuplePool.set(key, pair);
+    }
+    return pair;
+  };
+
+  /**
+   * Returns a cached 6-face material array for BoxGeometry accessories:
+   * BoxGeometry faces: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z.
+   * Faces listed in `ral7035FaceIndices` receive the RAL 7035 Light Grey backer coat.
+   */
+  const getAccessoryBoxMaterials = (
+    colorHex: string,
+    ral7035FaceIndices: number[],
+    roughness = 0.62,
+    metalness = 0.25
+  ): THREE.MeshStandardMaterial[] => {
+    const cKey = colorHex || '#0089b6';
+    const matKey = `${cKey}_${roughness}_${metalness}`;
+    let extMat = accessoryMatPool.get(matKey);
+    if (!extMat) {
+      extMat = new THREE.MeshStandardMaterial({
+        color: cKey,
+        roughness,
+        metalness,
+      });
+      accessoryMatPool.set(matKey, extMat);
+    }
+    const tupleKey = `${matKey}|${ral7035FaceIndices.join(',')}`;
+    let tuple = accessoryBoxTuplePool.get(tupleKey);
+    if (!tuple) {
+      const backSet = new Set(ral7035FaceIndices);
+      tuple = [0, 1, 2, 3, 4, 5].map((fi) => (backSet.has(fi) ? interiorRAL7035Mat : extMat!));
+      accessoryBoxTuplePool.set(tupleKey, tuple);
+    }
+    return tuple;
+  };
+
+  const getSDScrewGeo = (hasCaps: boolean) => (hasCaps ? sdScrewGeoCap : sdScrewGeoHex);
+
+  const getSDScrewMaterials = (
+    hasCaps: boolean,
+    capColorHex: string
+  ): [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial, THREE.MeshStandardMaterial] => {
+    const normHex = hasCaps ? normalizeHexColor(capColorHex || '#0089b6') : '__hex__';
+    let tuple = screwTuplePool.get(normHex);
+    if (!tuple) {
+      let headMat = hexHeadSteelMat;
+      if (hasCaps) {
+        let cached = capMatPool.get(normHex);
+        if (!cached) {
+          cached = new THREE.MeshStandardMaterial({ color: normHex, roughness: 0.72, metalness: 0.08 });
+          capMatPool.set(normHex, cached);
+        }
+        headMat = cached;
+      }
+      tuple = [headMat, epdmWasherMat, screwThreadSteelMat];
+      screwTuplePool.set(normHex, tuple);
+    }
+    return tuple;
+  };
+
+  const disposeAll = () => {
+    bubbleTex.dispose();
+    bubbleMat.dispose();
+    shutterTex.map.dispose();
+    shutterTex.bumpMap.dispose();
+    contactShadowTex.dispose();
+    interiorRAL7035Mat.dispose();
+    polycarbonateMat.dispose();
+    snowMat.dispose();
+    epdmWasherMat.dispose();
+    screwThreadSteelMat.dispose();
+    hexHeadSteelMat.dispose();
+    sdScrewGeoCap.dispose();
+    sdScrewGeoHex.dispose();
+    exteriorMatPool.forEach((m) => m.dispose());
+    exteriorMatPool.clear();
+    dualTuplePool.clear();
+    accessoryMatPool.forEach((m) => m.dispose());
+    accessoryMatPool.clear();
+    accessoryBoxTuplePool.clear();
+    capMatPool.forEach((m) => m.dispose());
+    capMatPool.clear();
+    screwTuplePool.clear();
+  };
+
+  return {
+    bubbleTex,
+    bubbleMat,
+    shutterTex,
+    contactShadowTex,
+    interiorRAL7035Mat,
+    polycarbonateMat,
+    snowMat,
+    epdmWasherMat,
+    screwThreadSteelMat,
+    getDualSheetMaterials,
+    getAccessoryBoxMaterials,
+    getSDScrewGeo,
+    getSDScrewMaterials,
+    disposeAll,
+  };
+}
+
+const Canvas3DResourcesContext = createContext<Canvas3DResources | null>(null);
+
+function Canvas3DResourcesProvider({ children }: { children: React.ReactNode }) {
+  const resources = useMemo(() => createCanvas3DResources(), []);
+  useEffect(() => {
+    return () => {
+      resources.disposeAll();
+    };
+  }, [resources]);
+
+  return (
+    <Canvas3DResourcesContext.Provider value={resources}>
+      {children}
+    </Canvas3DResourcesContext.Provider>
+  );
+}
+
+function useCanvas3DResources(): Canvas3DResources {
+  const ctx = useContext(Canvas3DResourcesContext);
+  if (!ctx) {
+    throw new Error('useCanvas3DResources must be used inside Canvas3DResourcesProvider');
+  }
+  return ctx;
+}
+
+function RoofSubSheetMesh({
+  shape,
+  shapeKey,
+  depth,
+  position,
+  rotation,
+  isSkylight,
+  colorHex,
+  onClick,
+}: {
+  shape: THREE.Shape;
+  shapeKey: string;
+  depth: number;
+  position: [number, number, number];
+  rotation?: [number, number, number];
+  isSkylight: boolean;
+  colorHex: string;
+  onClick: (e: any) => void;
+}) {
+  const resources = useCanvas3DResources();
+
+  const geometry = useMemo(() => {
+    const geom = new THREE.ExtrudeGeometry(shape, { depth: Math.max(0.01, depth), bevelEnabled: false });
+    if (!isSkylight) {
+      applyDualFinishGroups(geom, -1);
+    }
+    return geom;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shapeKey, depth, isSkylight]);
+
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
+  const material = isSkylight ? resources.polycarbonateMat : resources.getDualSheetMaterials(colorHex);
+
+  return (
+    <mesh
+      receiveShadow
+      position={position}
+      rotation={rotation}
+      geometry={geometry}
+      material={material}
+      dispose={null}
+      onClick={onClick}
+    />
+  );
+}
+
+interface CurvedArchStation {
+  x: number;
+  y: number;
+  nx: number;
+  ny: number;
+  s: number;
+}
+
+function buildCurvedRoofProfileSheetGeometry(
+  wSheet: number,
+  profileType: string,
+  isLast: boolean,
+  stations: CurvedArchStation[],
+  isSkylight: boolean
+): THREE.BufferGeometry {
+  const pts = getProfilePoints(wSheet, profileType, isLast);
+  if (pts.length < 2 || stations.length < 2) {
+    return new THREE.BufferGeometry();
+  }
+
+  const totalArcLen = Math.max(0.01, stations[stations.length - 1].s - stations[0].s);
+  const thickness = 0.0025;
+  const extPositions: number[] = [];
+  const extUvs: number[] = [];
+  const intPositions: number[] = [];
+  const intUvs: number[] = [];
+
+  const pushTri = (
+    posArr: number[],
+    uvArr: number[],
+    ax: number, ay: number, az: number, au: number, av: number,
+    bx: number, by: number, bz: number, bu: number, bv: number,
+    cx: number, cy: number, cz: number, cu: number, cv: number
+  ) => {
+    posArr.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    uvArr.push(au, av, bu, bv, cu, cv);
+  };
+
+  // Map profile coordinate p.x -> localZ = wSheet - p.x so rib pitch matches flat RoofSubSheetMesh & roof screws 1:1
+  for (let s = 0; s < stations.length - 1; s++) {
+    const st0 = stations[s];
+    const st1 = stations[s + 1];
+    const v0 = (st0.s - stations[0].s) / totalArcLen;
+    const v1 = (st1.s - stations[0].s) / totalArcLen;
+
+    for (let k = 0; k < pts.length - 1; k++) {
+      const p0 = pts[k];
+      const p1 = pts[k + 1];
+      const z0 = wSheet - p0.x;
+      const z1 = wSheet - p1.x;
+      const u0 = p0.x / Math.max(0.01, wSheet);
+      const u1 = p1.x / Math.max(0.01, wSheet);
+
+      // Exterior surface quad: A(k,s), B(k+1,s), C(k+1,s+1), D(k,s+1)
+      const ax = st0.x + p0.y * st0.nx, ay = st0.y + p0.y * st0.ny, az = z0;
+      const bx = st0.x + p1.y * st0.nx, by = st0.y + p1.y * st0.ny, bz = z1;
+      const cx = st1.x + p1.y * st1.nx, cy = st1.y + p1.y * st1.ny, cz = z1;
+      const dx = st1.x + p0.y * st1.nx, dy = st1.y + p0.y * st1.ny, dz = z0;
+
+      // Outward (+normal) winding
+      pushTri(extPositions, extUvs, ax, ay, az, u0, v0, dx, dy, dz, u0, v1, cx, cy, cz, u1, v1);
+      pushTri(extPositions, extUvs, ax, ay, az, u0, v0, cx, cy, cz, u1, v1, bx, by, bz, u1, v0);
+
+      // Interior RAL 7035 backer surface offset inward by sheet thickness
+      const iax = st0.x + (p0.y - thickness) * st0.nx, iay = st0.y + (p0.y - thickness) * st0.ny, iaz = z0;
+      const ibx = st0.x + (p1.y - thickness) * st0.nx, iby = st0.y + (p1.y - thickness) * st0.ny, ibz = z1;
+      const icx = st1.x + (p1.y - thickness) * st1.nx, icy = st1.y + (p1.y - thickness) * st1.ny, icz = z1;
+      const idx = st1.x + (p0.y - thickness) * st1.nx, idy = st1.y + (p0.y - thickness) * st1.ny, idz = z0;
+
+      // Inward (-normal) winding
+      pushTri(intPositions, intUvs, iax, iay, iaz, u0, v0, icx, icy, icz, u1, v1, idx, idy, idz, u0, v1);
+      pushTri(intPositions, intUvs, iax, iay, iaz, u0, v0, ibx, iby, ibz, u1, v0, icx, icy, icz, u1, v1);
+
+      // Start & end arch edge thickness caps
+      if (s === 0) {
+        pushTri(extPositions, extUvs, ax, ay, az, u0, 0, bx, by, bz, u1, 0, ibx, iby, ibz, u1, 0);
+        pushTri(extPositions, extUvs, ax, ay, az, u0, 0, ibx, iby, ibz, u1, 0, iax, iay, iaz, u0, 0);
+      }
+      if (s === stations.length - 2) {
+        pushTri(extPositions, extUvs, dx, dy, dz, u0, 1, idx, idy, idz, u0, 1, icx, icy, icz, u1, 1);
+        pushTri(extPositions, extUvs, dx, dy, dz, u0, 1, icx, icy, icz, u1, 1, cx, cy, cz, u1, 1);
+      }
+    }
+  }
+
+  const extVertCount = extPositions.length / 3;
+  const intVertCount = intPositions.length / 3;
+  const mergedPos = new Float32Array(extPositions.length + intPositions.length);
+  mergedPos.set(extPositions, 0);
+  mergedPos.set(intPositions, extPositions.length);
+  const mergedUv = new Float32Array(extUvs.length + intUvs.length);
+  mergedUv.set(extUvs, 0);
+  mergedUv.set(intUvs, extUvs.length);
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(mergedPos, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(mergedUv, 2));
+  geom.clearGroups();
+  if (isSkylight) {
+    geom.addGroup(0, extVertCount + intVertCount, 0);
+  } else {
+    if (extVertCount > 0) geom.addGroup(0, extVertCount, 0);
+    if (intVertCount > 0) geom.addGroup(extVertCount, intVertCount, 1);
+  }
+  geom.computeVertexNormals();
+  geom.computeBoundingBox();
+  geom.computeBoundingSphere();
+  return geom;
+}
+
+function buildCurvedInsulationGeometry(wSheet: number, stations: CurvedArchStation[], insetOffset = -0.012): THREE.BufferGeometry {
+  if (stations.length < 2) return new THREE.BufferGeometry();
+  const totalArcLen = Math.max(0.01, stations[stations.length - 1].s - stations[0].s);
+  const positions: number[] = [];
+  const uvs: number[] = [];
+
+  for (let s = 0; s < stations.length - 1; s++) {
+    const st0 = stations[s];
+    const st1 = stations[s + 1];
+    const v0 = (st0.s - stations[0].s) / totalArcLen;
+    const v1 = (st1.s - stations[0].s) / totalArcLen;
+
+    const x0 = st0.x + insetOffset * st0.nx;
+    const y0 = st0.y + insetOffset * st0.ny;
+    const x1 = st1.x + insetOffset * st1.nx;
+    const y1 = st1.y + insetOffset * st1.ny;
+
+    // Facing downward toward interior so silver bubble foil shines cleanly from inside
+    positions.push(
+      x0, y0, 0, x0, y0, wSheet, x1, y1, wSheet,
+      x0, y0, 0, x1, y1, wSheet, x1, y1, 0
+    );
+    uvs.push(
+      0, v0, 1, v0, 1, v1,
+      0, v0, 1, v1, 0, v1
+    );
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+  geom.computeVertexNormals();
+  geom.computeBoundingBox();
+  geom.computeBoundingSphere();
+  return geom;
+}
+
+function CurvedRoofSubSheetMesh({
+  wSheet,
+  profileType,
+  isLast,
+  stations,
+  shapeKey,
+  isSkylight,
+  colorHex,
+  hasInsulation,
+  onClick,
+}: {
+  wSheet: number;
+  profileType: string;
+  isLast: boolean;
+  stations: CurvedArchStation[];
+  shapeKey: string;
+  isSkylight: boolean;
+  colorHex: string;
+  hasInsulation: boolean;
+  onClick: (e: any) => void;
+}) {
+  const resources = useCanvas3DResources();
+
+  const geometry = useMemo(() => {
+    return buildCurvedRoofProfileSheetGeometry(wSheet, profileType, isLast, stations, isSkylight);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shapeKey, wSheet, profileType, isLast, isSkylight]);
+
+  const insulGeometry = useMemo(() => {
+    if (!hasInsulation || isSkylight) return null;
+    return buildCurvedInsulationGeometry(wSheet, stations, -0.012);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shapeKey, wSheet, hasInsulation, isSkylight]);
+
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+      insulGeometry?.dispose();
+    };
+  }, [geometry, insulGeometry]);
+
+  const material = isSkylight ? resources.polycarbonateMat : resources.getDualSheetMaterials(colorHex);
+
+  return (
+    <group>
+      <mesh
+        receiveShadow
+        castShadow
+        geometry={geometry}
+        material={material}
+        dispose={null}
+        onClick={onClick}
+      />
+      {insulGeometry && (
+        <mesh
+          receiveShadow
+          geometry={insulGeometry}
+          material={resources.bubbleMat}
+          dispose={null}
+        />
+      )}
+    </group>
+  );
+}
+
+interface CrimpedSheetColumnSpec {
+  localXStart: number;
+  width: number;
+  xOffset: number;
+  mirrorX?: boolean;
+}
+
+function buildCrimpedProfileSheetGeometry(
+  width: number,
+  profileType: string,
+  xOffset: number,
+  radius: number,
+  mirrorX = false,
+  arcSegments = 12,
+  straightZ = 0,
+  slopeAngle = 0
+): THREE.BufferGeometry {
+  const rawPts = getWallProfilePointsOffset(width, profileType, xOffset, false);
+  const pts = mirrorX
+    ? rawPts.map((p) => ({ x: width - p.x, y: p.y })).reverse()
+    : rawPts;
+
+  if (pts.length < 2) {
+    return new THREE.BufferGeometry();
+  }
+
+  // Build crimp bend stations: optional sloped straight cantilever roof transitioning C1-smoothly
+  // into a convex curved crimped front bullnose down to the drip lip (alpha = 0.14 rad).
+  const stations: { y: number; z: number; ny: number; nz: number }[] = [];
+  const hasStraight = straightZ > 0.001;
+  const effSlope = hasStraight ? slopeAngle : 0;
+  const alphaStart = Math.PI / 2 - effSlope;
+  const alphaEnd = 0.14;
+  const zJoin = straightZ + radius * Math.cos(alphaStart);
+  const yJoin = radius * Math.sin(alphaStart);
+  const nySlope = Math.cos(effSlope);
+  const nzSlope = Math.sin(effSlope);
+  const yWall = hasStraight ? yJoin + zJoin * Math.tan(effSlope) : radius;
+
+  // Short top wall-tuck station (6mm into wall plane) so canopy seats flush against wall sheet
+  stations.push({
+    y: yWall + (hasStraight ? 0.006 * Math.tan(effSlope) : 0),
+    z: -0.006,
+    ny: nySlope,
+    nz: nzSlope,
+  });
+
+  if (hasStraight) {
+    const straightSteps = 4;
+    for (let s = 0; s < straightSteps; s++) {
+      const t = s / straightSteps;
+      const zVal = t * zJoin;
+      const yVal = yWall - zVal * Math.tan(effSlope);
+      stations.push({ y: yVal, z: zVal, ny: nySlope, nz: nzSlope });
+    }
+  }
+
+  for (let s = 0; s <= arcSegments; s++) {
+    const t = s / arcSegments;
+    const alpha = alphaStart + (alphaEnd - alphaStart) * t;
+    const sinA = Math.sin(alpha);
+    const cosA = Math.cos(alpha);
+    stations.push({
+      y: radius * sinA,
+      z: straightZ + radius * cosA,
+      ny: sinA,
+      nz: cosA,
+    });
+  }
+  // Short straight downward front drip edge (35mm)
+  const lastSt = stations[stations.length - 1];
+  const dripLen = 0.035;
+  const dripTy = -Math.cos(alphaEnd);
+  const dripTz = Math.sin(alphaEnd);
+  stations.push({
+    y: lastSt.y + dripTy * dripLen,
+    z: lastSt.z + dripTz * dripLen,
+    ny: lastSt.ny,
+    nz: lastSt.nz,
+  });
+
+  const thickness = 0.0025;
+  const extPositions: number[] = [];
+  const intPositions: number[] = [];
+
+  const pushTri = (
+    arr: number[],
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    cx: number, cy: number, cz: number
+  ) => {
+    arr.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+  };
+
+  for (let s = 0; s < stations.length - 1; s++) {
+    const st0 = stations[s];
+    const st1 = stations[s + 1];
+
+    for (let k = 0; k < pts.length - 1; k++) {
+      const p0 = pts[k];
+      const p1 = pts[k + 1];
+
+      // Outer (colored) surface quad: A(k,s), B(k+1,s), C(k+1,s+1), D(k,s+1)
+      const ax = p0.x, ay = st0.y + p0.y * st0.ny, az = st0.z + p0.y * st0.nz;
+      const bx = p1.x, by = st0.y + p1.y * st0.ny, bz = st0.z + p1.y * st0.nz;
+      const cx = p1.x, cy = st1.y + p1.y * st1.ny, cz = st1.z + p1.y * st1.nz;
+      const dx = p0.x, dy = st1.y + p0.y * st1.ny, dz = st1.z + p0.y * st1.nz;
+
+      // Outward winding: (A, D, C) and (A, C, B)
+      pushTri(extPositions, ax, ay, az, dx, dy, dz, cx, cy, cz);
+      pushTri(extPositions, ax, ay, az, cx, cy, cz, bx, by, bz);
+
+      // Inner (RAL 7035 backer coat) surface quad offset inward by sheet thickness
+      const iax = p0.x, iay = st0.y + (p0.y - thickness) * st0.ny, iaz = st0.z + (p0.y - thickness) * st0.nz;
+      const ibx = p1.x, iby = st0.y + (p1.y - thickness) * st0.ny, ibz = st0.z + (p1.y - thickness) * st0.nz;
+      const icx = p1.x, icy = st1.y + (p1.y - thickness) * st1.ny, icz = st1.z + (p1.y - thickness) * st1.nz;
+      const idx = p0.x, idy = st1.y + (p0.y - thickness) * st1.ny, idz = st1.z + (p0.y - thickness) * st1.nz;
+
+      // Inward winding: (Ai, Ci, Di) and (Ai, Bi, Ci)
+      pushTri(intPositions, iax, iay, iaz, icx, icy, icz, idx, idy, idz);
+      pushTri(intPositions, iax, iay, iaz, ibx, iby, ibz, icx, icy, icz);
+
+      // Front drip lip edge cap (at last station)
+      if (s === stations.length - 2) {
+        pushTri(extPositions, dx, dy, dz, idx, idy, idz, icx, icy, icz);
+        pushTri(extPositions, dx, dy, dz, icx, icy, icz, cx, cy, cz);
+      }
+    }
+
+    // Left edge thickness cap (k = 0)
+    const pL = pts[0];
+    const l0ox = pL.x, l0oy = st0.y + pL.y * st0.ny, l0oz = st0.z + pL.y * st0.nz;
+    const l1ox = pL.x, l1oy = st1.y + pL.y * st1.ny, l1oz = st1.z + pL.y * st1.nz;
+    const l0ix = pL.x, l0iy = st0.y + (pL.y - thickness) * st0.ny, l0iz = st0.z + (pL.y - thickness) * st0.nz;
+    const l1ix = pL.x, l1iy = st1.y + (pL.y - thickness) * st1.ny, l1iz = st1.z + (pL.y - thickness) * st1.nz;
+    pushTri(extPositions, l0ox, l0oy, l0oz, l0ix, l0iy, l0iz, l1ix, l1iy, l1iz);
+    pushTri(extPositions, l0ox, l0oy, l0oz, l1ix, l1iy, l1iz, l1ox, l1oy, l1oz);
+
+    // Right edge thickness cap (k = pts.length - 1)
+    const pR = pts[pts.length - 1];
+    const r0ox = pR.x, r0oy = st0.y + pR.y * st0.ny, r0oz = st0.z + pR.y * st0.nz;
+    const r1ox = pR.x, r1oy = st1.y + pR.y * st1.ny, r1oz = st1.z + pR.y * st1.nz;
+    const r0ix = pR.x, r0iy = st0.y + (pR.y - thickness) * st0.ny, r0iz = st0.z + (pR.y - thickness) * st0.nz;
+    const r1ix = pR.x, r1iy = st1.y + (pR.y - thickness) * st1.ny, r1iz = st1.z + (pR.y - thickness) * st1.nz;
+    pushTri(extPositions, r0ox, r0oy, r0oz, r1ox, r1oy, r1oz, r1ix, r1iy, r1iz);
+    pushTri(extPositions, r0ox, r0oy, r0oz, r1ix, r1iy, r1iz, r0ix, r0iy, r0iz);
+  }
+
+  const extVertCount = extPositions.length / 3;
+  const intVertCount = intPositions.length / 3;
+  const merged = new Float32Array(extPositions.length + intPositions.length);
+  merged.set(extPositions, 0);
+  merged.set(intPositions, extPositions.length);
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(merged, 3));
+  geom.clearGroups();
+  if (extVertCount > 0) geom.addGroup(0, extVertCount, 0);
+  if (intVertCount > 0) geom.addGroup(extVertCount, intVertCount, 1);
+  geom.computeVertexNormals();
+  geom.computeBoundingBox();
+  geom.computeBoundingSphere();
+  return geom;
+}
+
+function CrimpedProfileSheetItem({
+  sheet,
+  profileType,
+  radius,
+  straightZ = 0,
+  slopeAngle = 0,
+  colorHex,
+}: {
+  sheet: CrimpedSheetColumnSpec;
+  profileType: string;
+  radius: number;
+  straightZ?: number;
+  slopeAngle?: number;
+  colorHex: string;
+}) {
+  const resources = useCanvas3DResources();
+
+  const geometry = useMemo(
+    () =>
+      buildCrimpedProfileSheetGeometry(
+        sheet.width,
+        profileType,
+        sheet.xOffset,
+        radius,
+        !!sheet.mirrorX,
+        12,
+        straightZ,
+        slopeAngle
+      ),
+    [sheet.width, profileType, sheet.xOffset, radius, sheet.mirrorX, straightZ, slopeAngle]
+  );
+
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
+  const dualMats = useMemo(
+    () => resources.getDualSheetMaterials(colorHex),
+    [resources, colorHex]
+  );
+
+  return (
+    <mesh
+      position={[sheet.localXStart, 0, 0]}
+      geometry={geometry}
+      material={dualMats}
+      castShadow
+      receiveShadow
+      dispose={null}
+    />
+  );
+}
+
+function CrimpedProfileCanopy({
+  sheets,
+  totalWidth,
+  centerX = 0,
+  profileType,
+  radius,
+  straightZ = 0,
+  slopeAngle = 0,
+  colorHex,
+  bracketPositions,
+}: {
+  sheets: CrimpedSheetColumnSpec[];
+  totalWidth: number;
+  centerX?: number;
+  profileType: string;
+  radius: number;
+  straightZ?: number;
+  slopeAngle?: number;
+  colorHex: string;
+  bracketPositions: number[];
+}) {
+  const isDeepCantilever = straightZ > 0.08;
+  const effSlope = isDeepCantilever ? slopeAngle : 0;
+  const alphaJoin = Math.PI / 2 - effSlope;
+  const zJoin = straightZ + radius * Math.cos(alphaJoin);
+  const yJoin = radius * Math.sin(alphaJoin);
+  const wallRiseY = isDeepCantilever ? yJoin + zJoin * Math.tan(effSlope) : radius;
+
+  // Keep every steel support bracket & runner bar strictly inside innerR so nothing ever protrudes through the crimped sheet
+  const armLen = Math.max(0.12, radius - 0.085);
+  const diagCenter = (armLen + 0.016) / 2;
+  const diagLen = Math.max(0.06, (armLen - 0.016) * Math.SQRT2);
+  const purlinR = Math.max(0.12, radius - 0.036);
+  // Deep cantilever trusses already include wall ledgers, mid-span roof purlin, and front eave purlin/tie beam;
+  // omit disconnected floating sub-purlin bar inside the curved front nose.
+  const purlinAngles = isDeepCantilever ? [] : [0.42, 1.08];
+
+  // Deep cantilever closed-truss dimensions (100% strictly underneath sloped roof & curved nose)
+  const cleatBaseY = 0.016;
+  const cleatZ = 0.016;
+  const rafterZA = cleatZ;
+  const rafterYA = Math.max(cleatBaseY + 0.10, wallRiseY - 0.044 - rafterZA * Math.tan(effSlope));
+  const trussOuterZ = Math.max(rafterZA + 0.14, Math.min(zJoin - 0.01, straightZ + radius - 0.09));
+  const rafterYB = Math.max(cleatBaseY + 0.08, wallRiseY - 0.044 - trussOuterZ * Math.tan(effSlope));
+  const cleatH = Math.max(0.08, rafterYA - cleatBaseY);
+  const tieLen = Math.max(0.12, trussOuterZ - cleatZ);
+  const outerPostH = Math.max(0.06, rafterYB - cleatBaseY);
+  const rafterLen = Math.hypot(trussOuterZ - rafterZA, rafterYA - rafterYB);
+  const rafterAngleX = Math.atan2(rafterYA - rafterYB, trussOuterZ - rafterZA);
+
+  // Two-panel Pratt truss webbing for deep canopies; single closed corner-to-corner diagonal for compact canopies
+  const hasMidWeb = tieLen > 0.55;
+  const midZ = (cleatZ + trussOuterZ) / 2;
+  const midTopY = (rafterYA + rafterYB) / 2;
+  const midPostH = Math.max(0.06, midTopY - cleatBaseY);
+
+  const diag1Dz = (hasMidWeb ? midZ : trussOuterZ) - cleatZ;
+  const diag1Dy = (hasMidWeb ? midTopY : rafterYB) - cleatBaseY;
+  const diag1Len = Math.hypot(diag1Dz, diag1Dy);
+  const diag1RotX = Math.atan2(diag1Dz, diag1Dy);
+
+  const diag2Dz = trussOuterZ - midZ;
+  const diag2Dy = rafterYB - cleatBaseY;
+  const diag2Len = Math.hypot(diag2Dz, diag2Dy);
+  const diag2RotX = Math.atan2(diag2Dz, diag2Dy);
+
+  const spanBarW = Math.max(0.1, totalWidth - 0.04);
+  const resources = useCanvas3DResources();
+  const apronDualMats = resources.getAccessoryBoxMaterials(colorHex, [3, 5], 0.32, 0.45);
+
+  return (
+    <group>
+      {/* Profile-matched crimped sheets (aligned 1:1 with wall sheet columns & dual-finish RAL 7035 underside) */}
+      {sheets.map((sheet, idx) => (
+        <CrimpedProfileSheetItem
+          key={`crimp_sheet_${idx}_${sheet.localXStart.toFixed(3)}`}
+          sheet={sheet}
+          profileType={profileType}
+          radius={radius}
+          straightZ={straightZ}
+          slopeAngle={slopeAngle}
+          colorHex={colorHex}
+        />
+      ))}
+
+      {/* Top Head Wall-Flashing L-Apron sealing the top crimp edge to the wall (RAL 7035 back/underside) */}
+      <mesh position={[centerX, wallRiseY + 0.045, 0.012]} castShadow receiveShadow material={apronDualMats} dispose={null}>
+        <boxGeometry args={[totalWidth, 0.055, 0.024]} />
+      </mesh>
+
+      {/* Continuous Horizontal Wall-Mount Ledger Channels & Front Eave Tie Beams completing the cantilever truss box */}
+      {isDeepCantilever ? (
+        <>
+          {/* Wall-mount bottom ledger beam tying all bracket bases to the wall */}
+          <mesh position={[centerX, cleatBaseY, cleatZ]} castShadow>
+            <boxGeometry args={[spanBarW, 0.028, 0.028]} />
+            <meshStandardMaterial color="#334155" roughness={0.42} metalness={0.8} />
+          </mesh>
+          {/* Wall-mount top ledger beam tying all rafter roots to the wall */}
+          <mesh position={[centerX, rafterYA, cleatZ]} castShadow>
+            <boxGeometry args={[spanBarW, 0.028, 0.028]} />
+            <meshStandardMaterial color="#334155" roughness={0.42} metalness={0.8} />
+          </mesh>
+          {/* Continuous Front Eave Bottom Tie Beam tying outer truss tips across full canopy span */}
+          <mesh position={[centerX, cleatBaseY, trussOuterZ]} castShadow>
+            <boxGeometry args={[spanBarW, 0.028, 0.028]} />
+            <meshStandardMaterial color="#334155" roughness={0.42} metalness={0.8} />
+          </mesh>
+          {/* Continuous Front Eave Top Purlin at outer rafter-to-nose transition */}
+          <mesh position={[centerX, rafterYB, trussOuterZ]} rotation={[rafterAngleX, 0, 0]} castShadow>
+            <boxGeometry args={[spanBarW, 0.026, 0.026]} />
+            <meshStandardMaterial color="#334155" roughness={0.42} metalness={0.8} />
+          </mesh>
+          {/* Mid-span sloped roof sub-purlin runner bar */}
+          <mesh
+            position={[centerX, midTopY + 0.008, midZ + 0.002]}
+            rotation={[rafterAngleX, 0, 0]}
+            castShadow
+          >
+            <boxGeometry args={[spanBarW, 0.024, 0.024]} />
+            <meshStandardMaterial color="#334155" roughness={0.42} metalness={0.8} />
+          </mesh>
+        </>
+      ) : (
+        <>
+          {/* Wall-mount bottom ledger beam & outer eave tie bar for compact canopies */}
+          <mesh position={[centerX, 0.016, 0.016]} castShadow>
+            <boxGeometry args={[spanBarW, 0.024, 0.024]} />
+            <meshStandardMaterial color="#334155" roughness={0.42} metalness={0.8} />
+          </mesh>
+          <mesh position={[centerX, 0.016, armLen + 0.015]} castShadow>
+            <boxGeometry args={[spanBarW, 0.024, 0.024]} />
+            <meshStandardMaterial color="#334155" roughness={0.42} metalness={0.8} />
+          </mesh>
+        </>
+      )}
+
+      {/* Recessed Steel Sub-Purlin Runner Bars supporting the curved nose from underneath */}
+      {purlinAngles.map((ang, idx) => (
+        <mesh
+          key={`crimp_purlin_${idx}`}
+          position={[centerX, purlinR * Math.sin(ang), straightZ + purlinR * Math.cos(ang)]}
+          rotation={[Math.PI / 2 - ang, 0, 0]}
+          castShadow
+        >
+          <boxGeometry args={[spanBarW, 0.022, 0.022]} />
+          <meshStandardMaterial color="#334155" roughness={0.42} metalness={0.8} />
+        </mesh>
+      ))}
+
+      {/* Complete Closed-Truss Structural Support Brackets (100% underneath inner canopy surface) */}
+      {bracketPositions.map((bx, idx) => (
+        <group key={`crimp_bracket_${idx}`} position={[bx, 0, 0]}>
+          {isDeepCantilever ? (
+            <>
+              {/* Vertical wall-mount cleat */}
+              <mesh position={[0, cleatBaseY + cleatH / 2, cleatZ]} castShadow>
+                <boxGeometry args={[0.028, cleatH + 0.024, 0.028]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+              </mesh>
+              {/* Horizontal bottom tie-chord reaching exact outer end post */}
+              <mesh position={[0, cleatBaseY, cleatZ + tieLen / 2]} castShadow>
+                <boxGeometry args={[0.028, 0.028, tieLen + 0.024]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+              </mesh>
+              {/* Sloped cantilever top rafter meeting wall cleat and outer end post cleanly */}
+              <mesh
+                position={[0, (rafterYA + rafterYB) / 2, (rafterZA + trussOuterZ) / 2]}
+                rotation={[rafterAngleX, 0, 0]}
+                castShadow
+              >
+                <boxGeometry args={[0.028, 0.030, rafterLen + 0.024]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+              </mesh>
+              {/* Closed vertical outer end post tying bottom tie-chord up to top rafter */}
+              <mesh position={[0, cleatBaseY + outerPostH / 2, trussOuterZ]} castShadow>
+                <boxGeometry args={[0.028, outerPostH + 0.024, 0.028]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+              </mesh>
+              {/* Mid-span vertical truss post (for wider deep projections) */}
+              {hasMidWeb && (
+                <mesh position={[0, cleatBaseY + midPostH / 2, midZ]} castShadow>
+                  <boxGeometry args={[0.024, midPostH + 0.016, 0.024]} />
+                  <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+                </mesh>
+              )}
+              {/* Primary diagonal truss web strut */}
+              <mesh
+                position={[
+                  0,
+                  (cleatBaseY + (hasMidWeb ? midTopY : rafterYB)) / 2,
+                  (cleatZ + (hasMidWeb ? midZ : trussOuterZ)) / 2,
+                ]}
+                rotation={[diag1RotX, 0, 0]}
+                castShadow
+              >
+                <boxGeometry args={[0.024, diag1Len, 0.024]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+              </mesh>
+              {/* Secondary outer diagonal truss web strut */}
+              {hasMidWeb && (
+                <mesh
+                  position={[0, (cleatBaseY + rafterYB) / 2, (midZ + trussOuterZ) / 2]}
+                  rotation={[diag2RotX, 0, 0]}
+                  castShadow
+                >
+                  <boxGeometry args={[0.024, diag2Len, 0.024]} />
+                  <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+                </mesh>
+              )}
+            </>
+          ) : (
+            <>
+              {/* Vertical wall-mount cleat */}
+              <mesh position={[0, armLen / 2 + 0.015, 0.016]} castShadow>
+                <boxGeometry args={[0.024, armLen, 0.024]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+              </mesh>
+              {/* Horizontal bottom tie-arm */}
+              <mesh position={[0, 0.016, armLen / 2 + 0.015]} castShadow>
+                <boxGeometry args={[0.024, 0.024, armLen]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+              </mesh>
+              {/* Recessed diagonal knee brace connecting wall cleat top (y=armLen, z=0.016) to tie-arm tip (y=0.016, z=armLen) */}
+              <mesh
+                position={[0, diagCenter, diagCenter]}
+                rotation={[-Math.PI / 4, 0, 0]}
+                castShadow
+              >
+                <boxGeometry args={[0.022, diagLen, 0.022]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+              </mesh>
+            </>
+          )}
+        </group>
+      ))}
+    </group>
+  );
 }
 
 function WallSubSheetComponent({
@@ -1871,7 +4901,7 @@ function WallSubSheetComponent({
   panelColors,
   handlePanelClick,
 }: WallSubSheetComponentProps) {
-  const bubbleTex = useBubbleInsulationTexture();
+  const resources = useCanvas3DResources();
 
   // Compute getWallTopY internally
   const h = specs.eaveHeight;
@@ -1930,6 +4960,8 @@ function WallSubSheetComponent({
       geom.computeBoundingBox();
       geom.computeBoundingSphere();
     }
+    // Exterior side gets chosen wall color (group 0); interior-facing side gets RAL 7035 Light Grey (group 1)
+    applyDualFinishGroups(geom, invertY ? 1 : -1);
     return geom;
   }, [
     wSub,
@@ -1977,8 +5009,8 @@ function WallSubSheetComponent({
   }, [hasSlope, sub.xStart, sub.yEnd, sub.yStart, startX, wSub, hSub, specs.width, specs.eaveHeight, specs.roofSlope, specs.roofType, specs.frameType]);
 
   const resolvedWallColor = getPanelColor(panelKey, color, 'wall', specs, panelColors);
-  const wallPanelMat = useMemo(() => getWallPanelMaterial(resolvedWallColor), [resolvedWallColor]);
-  const bubbleInsulationMat = useMemo(() => getBubbleInsulationMaterial(), []);
+  const wallDualMats = useMemo(() => resources.getDualSheetMaterials(resolvedWallColor), [resources, resolvedWallColor]);
+  const bubbleInsulationMat = resources.bubbleMat;
 
   return (
     <group key={idx} position={[sub.xStart, sub.yStart, 0]}>
@@ -1986,18 +5018,20 @@ function WallSubSheetComponent({
         receiveShadow
         rotation={[-Math.PI / 2, 0, 0]}
         geometry={geometry}
-        material={wallPanelMat}
-        onClick={(e) => handlePanelClick(e, panelKey, color, 'wall')}
+        material={wallDualMats}
+        dispose={null}
+        onClick={(e) => handlePanelClick(e, panelKey, color, 'wall', { lengthM: hSub, widthM: wSub })}
       />
 
-      {/* Air Bubble Insulation Layer within Wall Structure */}
+      {/* Silver Air Bubble Insulation Layer within Wall Structure */}
       {specs.hasInsulation !== false && (
-        <mesh 
-          position={[0, 0, invertY ? -0.006 : 0.006]} 
+        <mesh
+          position={[0, 0, invertY ? -0.006 : 0.006]}
           rotation={invertY ? [0, Math.PI, 0] : [0, 0, 0]}
           scale={invertY ? [-1, 1, 1] : [1, 1, 1]}
           receiveShadow
           material={bubbleInsulationMat}
+          dispose={null}
         >
           <shapeGeometry args={[insulationShape]} />
         </mesh>
@@ -2006,14 +5040,64 @@ function WallSubSheetComponent({
   );
 }
 
+function DualFinishExtrudeMesh({
+  shape,
+  depth,
+  colorHex,
+  axis = 'y',
+  interiorSign = -1,
+  position = [0, 0, 0],
+  rotation = [0, 0, 0],
+  onClick,
+}: {
+  shape: THREE.Shape;
+  depth: number;
+  colorHex: string;
+  axis?: 'x' | 'y' | 'z';
+  interiorSign?: 1 | -1;
+  position?: [number, number, number];
+  rotation?: [number, number, number];
+  onClick?: (e: any) => void;
+}) {
+  const resources = useCanvas3DResources();
+  const geom = useMemo(() => {
+    const g = new THREE.ExtrudeGeometry(shape, { depth: Math.max(0.005, depth), bevelEnabled: false });
+    applyDualFinishGroupsByAxis(g, axis, interiorSign);
+    return g;
+  }, [shape, depth, axis, interiorSign]);
+
+  useEffect(() => {
+    return () => {
+      geom.dispose();
+    };
+  }, [geom]);
+
+  const mats = useMemo(() => resources.getDualSheetMaterials(colorHex), [resources, colorHex]);
+
+  return (
+    <mesh
+      position={position}
+      rotation={rotation}
+      geometry={geom}
+      material={mats}
+      castShadow
+      receiveShadow
+      dispose={null}
+      onClick={onClick}
+    />
+  );
+}
+
 function SDScrewInstances({
   positions,
+  rotations,
   geometry,
   material,
 }: {
   positions: [number, number, number][];
+  rotations?: [number, number, number][];
   geometry: THREE.BufferGeometry;
-  material: THREE.Material;
+  material: THREE.Material | THREE.Material[];
 }) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
 
@@ -2024,12 +5108,17 @@ function SDScrewInstances({
     for (let i = 0; i < positions.length; i++) {
       const [x, y, z] = positions[i];
       dummy.position.set(x, y, z);
+      if (rotations && rotations[i]) {
+        dummy.rotation.set(rotations[i][0], rotations[i][1], rotations[i][2]);
+      } else {
+        dummy.rotation.set(0, 0, 0);
+      }
       dummy.updateMatrix();
       mesh.setMatrixAt(i, dummy.matrix);
     }
     mesh.instanceMatrix.needsUpdate = true;
     mesh.computeBoundingSphere();
-  }, [positions, geometry, material]);
+  }, [positions, rotations, geometry, material]);
 
   if (positions.length === 0) return null;
 
@@ -2040,12 +5129,29 @@ function SDScrewInstances({
       args={[geometry, material, positions.length]}
       receiveShadow
       frustumCulled={false}
+      dispose={null}
     />
   );
 }
 
-function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = false, weatherType = 'clear' }: { specs: ProjectSpecs, panelColors: Record<string, string>, setPanelColors: React.Dispatch<React.SetStateAction<Record<string, string>>>, framingOnly?: boolean, weatherType?: string }) {
-  const bubbleTex = useBubbleInsulationTexture();
+function Building3DModel({
+  specs,
+  dimensionUnit = 'm',
+  panelColors,
+  setPanelColors,
+  framingOnly = false,
+  weatherType = 'clear',
+  onSelectProduct,
+}: {
+  specs: ProjectSpecs;
+  dimensionUnit?: 'm' | 'ft';
+  panelColors: Record<string, string>;
+  setPanelColors: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  framingOnly?: boolean;
+  weatherType?: string;
+  onSelectProduct?: (info: SelectedProductInfo) => void;
+}) {
+  const resources = useCanvas3DResources();
   const w = specs.width;
   const l = Math.max(specs.length, 1);
   const h = specs.eaveHeight;
@@ -2263,25 +5369,31 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
   }, []);
 
   const hasSDCaps = specs.hasPVCCaps !== false;
-  const sdCapColor = specs.pvcCapColor || "#0089b6";
+  const sdCapColor = specs.pvcCapColor || specs.wallColor || specs.roofColor || "#0089b6";
   const sdResources = useMemo(() => {
-    const r = hasSDCaps ? 0.015 : 0.0075;
-    const d = hasSDCaps ? 0.01 : 0.005;
-    const geoX = new THREE.CylinderGeometry(r, r, d, 8);
-    geoX.rotateZ(Math.PI / 2);
-    const geoZ = new THREE.CylinderGeometry(r, r, d, 8);
-    geoZ.rotateX(Math.PI / 2);
-    const mat = hasSDCaps
-      ? new THREE.MeshStandardMaterial({ color: sdCapColor, roughness: 0.8 })
-      : new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.2, metalness: 0.9 });
-    return { geoX, geoZ, mat, d };
-  }, [hasSDCaps, sdCapColor]);
+    const d = hasSDCaps ? 0.013 : 0.010;
+    const baseGeo = resources.getSDScrewGeo(hasSDCaps);
+    // Pre-oriented threaded 3D SD screw geometries so every shank points INWARD into steel purlins & girts
+    const geoY = baseGeo.clone(); // +Y cap outward, -Y threaded shank down into purlin
+    const geoLeft = baseGeo.clone();
+    geoLeft.rotateZ(Math.PI / 2); // -X cap outward on Left wall, +X threaded shank into girt
+    const geoRight = baseGeo.clone();
+    geoRight.rotateZ(-Math.PI / 2); // +X cap outward on Right wall, -X threaded shank into girt
+    const geoFront = baseGeo.clone();
+    geoFront.rotateX(-Math.PI / 2); // -Z cap outward on Front wall, +Z threaded shank into girt
+    const geoBack = baseGeo.clone();
+    geoBack.rotateX(Math.PI / 2); // +Z cap outward on Back wall, -Z threaded shank into girt
+    const getScrewMats = (hexColor: string) => resources.getSDScrewMaterials(hasSDCaps, hexColor || sdCapColor);
+    return { geoY, geoLeft, geoRight, geoFront, geoBack, getScrewMats, d };
+  }, [hasSDCaps, sdCapColor, resources]);
 
   useEffect(() => {
     return () => {
-      sdResources.geoX.dispose();
-      sdResources.geoZ.dispose();
-      sdResources.mat.dispose();
+      sdResources.geoY.dispose();
+      sdResources.geoLeft.dispose();
+      sdResources.geoRight.dispose();
+      sdResources.geoFront.dispose();
+      sdResources.geoBack.dispose();
     };
   }, [sdResources]);
 
@@ -2358,12 +5470,121 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     return roofTexCache.current[cacheKey];
   };
 
-  const handlePanelClick = (e: any, key: string, baseColor: string, type: 'roof' | 'wall') => {
+  const fmtLen3D = (mVal: number) =>
+    dimensionUnit === 'ft'
+      ? `${(mVal * 3.28084).toFixed(2)} ft (${mVal.toFixed(2)} m)`
+      : `${mVal.toFixed(2)} m (${(mVal * 3.28084).toFixed(1)} ft)`;
+
+  const handlePanelClick = (
+    e: any,
+    key: string,
+    baseColor: string,
+    type: 'roof' | 'wall',
+    meta?: { lengthM?: number; widthM?: number; isSkylight?: boolean; isVentSheet?: boolean }
+  ) => {
     e.stopPropagation();
-    const currentColor = getPanelColor(key, baseColor, type, specs, panelColors);
-    const currentIndex = STANDARD_COLORS.findIndex(c => c.hex === currentColor);
-    const nextIndex = currentIndex >= 0 ? (currentIndex + 1) % STANDARD_COLORS.length : 0;
-    setPanelColors(prev => ({ ...prev, [key]: STANDARD_COLORS[nextIndex].hex }));
+    const isSkylight = !!meta?.isSkylight || baseColor === 'transparent';
+    const thicknessSpec =
+      specs.highWindVelocity || specs.snowLoad
+        ? '0.60 – 0.65 mm (Reinforced Heavy Gauge)'
+        : '0.47 – 0.50 mm (Color Coated Galvalume)';
+
+    if (type === 'roof') {
+      const profileName =
+        specs.roofType === 'Curved'
+          ? 'Curved & Crimped Sheet'
+          : specs.roofProfile || '7v Profile';
+      const coverWidthMm =
+        specs.roofProfile === '7v Profile'
+          ? '1188 mm cover (1253 mm total)'
+          : specs.roofProfile === '6v Profile'
+          ? '990 mm cover (1055 mm total)'
+          : '1000 mm cover (1060 mm total)';
+      const slopeLabel = key.startsWith('d1')
+        ? 'Left Roof Slope'
+        : key.startsWith('d2')
+        ? 'Right Roof Slope'
+        : key.startsWith('single')
+        ? 'Single Slope Roof'
+        : key.startsWith('m1')
+        ? 'Lower Left Steep Slope'
+        : key.startsWith('m2')
+        ? 'Upper Left Shallow Slope'
+        : key.startsWith('m3')
+        ? 'Upper Right Shallow Slope'
+        : key.startsWith('m4')
+        ? 'Lower Right Steep Slope'
+        : key.startsWith('curved')
+        ? 'Curved Arch Roof'
+        : 'Roof Slope';
+      const colMatch = key.match(/sheet_(\d+)/);
+      const colNum = colMatch ? parseInt(colMatch[1], 10) + 1 : 1;
+
+      onSelectProduct?.({
+        id: key,
+        title: isSkylight
+          ? 'Polycarbonate Skylight Sheet'
+          : meta?.isVentSheet
+          ? 'Turbo Vent Base Roof Sheet'
+          : 'Roof Profile Sheet',
+        category: 'Roof Sheet',
+        subtitle: `${slopeLabel} • Column #${colNum}`,
+        panelKey: isSkylight ? undefined : key,
+        panelType: 'roof',
+        specColorKey: isSkylight ? undefined : 'roofColor',
+        defaultColor: specs.roofColor || '#0089b6',
+        isSkylight,
+        specsList: [
+          { label: 'Sheet Profile', value: isSkylight ? `UV Polycarbonate (${profileName})` : profileName },
+          { label: 'Cover Width', value: coverWidthMm },
+          { label: 'Cut Length', value: meta?.lengthM ? fmtLen3D(meta.lengthM) : 'Auto-Calculated' },
+          { label: 'Sheet Thickness', value: isSkylight ? '2.0 mm UV-Stabilized Polycarbonate' : thicknessSpec },
+          { label: 'Interior Finish', value: isSkylight ? 'Translucent Diffused Daylight' : 'RAL 7035 Light Grey Backer Coat' },
+          { label: 'Insulation', value: !isSkylight && specs.hasInsulation !== false ? 'Silver Air Bubble Foil Insulation' : 'None' },
+          { label: 'Roof Pitch', value: `${specs.roofSlope}% (${specs.roofType})` },
+        ],
+      });
+      return;
+    }
+
+    const wallMatch = key.match(/wall_([lrfb])_(\d+)(?:_(\d+))?/);
+    const sideCode = wallMatch ? wallMatch[1] : 'f';
+    const sideName =
+      sideCode === 'l'
+        ? 'Left Sidewall'
+        : sideCode === 'r'
+        ? 'Right Sidewall'
+        : sideCode === 'b'
+        ? 'Back Endwall / Gable'
+        : 'Front Endwall / Gable';
+    const colNum = wallMatch ? parseInt(wallMatch[2], 10) + 1 : 1;
+    const profileName = specs.wallProfile || '7v Profile';
+    const coverWidthMm =
+      profileName === '7v Profile'
+        ? '1188 mm cover (1253 mm total)'
+        : profileName === '6v Profile'
+        ? '990 mm cover (1055 mm total)'
+        : '1000 mm cover (1060 mm total)';
+
+    onSelectProduct?.({
+      id: key,
+      title: 'Wall Cladding Profile Sheet',
+      category: 'Wall Sheet',
+      subtitle: `${sideName} • Sheet Col #${colNum}`,
+      panelKey: key,
+      panelType: 'wall',
+      specColorKey: 'wallColor',
+      defaultColor: specs.wallColor || '#0089b6',
+      specsList: [
+        { label: 'Sheet Profile', value: profileName },
+        { label: 'Cover Width', value: coverWidthMm },
+        { label: 'Cut Height / Length', value: meta?.lengthM ? fmtLen3D(meta.lengthM) : fmtLen3D(h) },
+        { label: 'Sheet Thickness', value: thicknessSpec },
+        { label: 'Interior Finish', value: 'RAL 7035 Light Grey Backer Coat' },
+        { label: 'Insulation', value: specs.hasInsulation !== false ? 'Silver Air Bubble Foil Insulation' : 'None' },
+        { label: 'Fasteners', value: '12-14 × 25 mm Self-Drilling Screws with EPDM Washer' },
+      ],
+    });
   };
 
   const getRoofY = (x: number) => {
@@ -2474,15 +5695,30 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     colXPositions.push(w / 2 - 0.35);
 
     const wallOpeningsLayout = getWallOpeningsLayout(specs);
+    const rollingShutter = getRollingShutterLayout(specs);
 
-    const gateW = Math.min(4, l * 0.6);
-    const gateWFront = Math.min(4, w * 0.6);
-    const gateH = Math.min(3, h * 0.8);
+    const gateH = rollingShutter ? rollingShutter.gateHeight : Math.min(3, h * 0.8);
+    const isLeftGate = rollingShutter?.wall === 'Left';
+    const isRightGate = rollingShutter?.wall === 'Right';
+    const isFrontGate = rollingShutter?.wall === 'Front';
+    const isBackGate = rollingShutter?.wall === 'Back';
 
-    const isLeftGate = specs.hasProfileGate !== false && specs.profileGatePosition === 'Left';
-    const isRightGate = specs.hasProfileGate !== false && specs.profileGatePosition === 'Right';
-    const isFrontGate = specs.hasProfileGate !== false && (!specs.profileGatePosition || specs.profileGatePosition === 'Front');
-    const isBackGate = specs.hasProfileGate !== false && specs.profileGatePosition === 'Back';
+    // Uniform bottom cladding sheet height across all 4 walls, snapped directly onto a structural wall girt
+    // so every horizontal sheet lap joint sits over a girt and is fastened by that girt's screw line.
+    const wallGirtSpacing3D = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
+    const eaveWallTopY = getWallTopY(-w / 2);
+    const maxBuildingWallTopY = Math.max(
+      eaveWallTopY,
+      getWallTopY(0),
+      getWallTopY(w / 2)
+    );
+    const uniformBottomWallH3D = getUniformBottomWallHeight(
+      h,
+      maxBuildingWallTopY,
+      6.0,
+      wallGirtSpacing3D,
+      specs.frameType === 'Truss'
+    );
 
     for (let i = 0; i < numZSheets; i++) {
       const isLast = i === numZSheets - 1;
@@ -2491,18 +5727,22 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       const heightLeft = getWallTopY(-w/2);
       const heightRight = getWallTopY(w/2);
 
-      const gateStartZ = l / 2 - gateW / 2;
-      const gateEndZ = l / 2 + gateW / 2;
-      
+      const gateStartZ = rollingShutter && rollingShutter.isSideWall ? rollingShutter.gateStart : -1;
+      const gateEndZ = rollingShutter && rollingShutter.isSideWall ? rollingShutter.gateEnd : -1;
+
       let cutStartZ = -1;
       let cutEndZ = -1;
       const zStartX = i * effWidth;
       const zEndX = zStartX + wSheet;
       const overlapGap = 0.0;
 
-      if (zEndX > gateStartZ && zStartX < gateEndZ) {
-          cutStartZ = Math.max(0, gateStartZ - zStartX);
-          cutEndZ = Math.min(wSheet - overlapGap, gateEndZ - zStartX);
+      if (rollingShutter && rollingShutter.isSideWall && i >= rollingShutter.startCol && i <= rollingShutter.endCol) {
+        // Sheet-aligned rolling shutter opening: cuts full width [0, wSheet] cleanly below gateH
+        cutStartZ = 0;
+        cutEndZ = wSheet - overlapGap;
+      } else if (rollingShutter && rollingShutter.isSideWall && zEndX > gateStartZ + 0.001 && zStartX < gateEndZ - 0.001) {
+        cutStartZ = Math.max(0, gateStartZ - zStartX);
+        cutEndZ = Math.min(wSheet - overlapGap, gateEndZ - zStartX);
       }
 
       // Sheet-aligned cutouts: openings occupy the full width [0, wSheet] of their assigned vertical sheet column
@@ -2515,8 +5755,7 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         .map((o) => ({ xMin: 0, xMax: wSheet - overlapGap, yMin: o.yMin, yMax: o.yMax }));
 
       const keyLeft = `wall_l_${i}`;
-      const segmentsLeft = Math.ceil(heightLeft / 6);
-      const segHLeft = heightLeft / segmentsLeft;
+      const leftVertSegs = getWallColumnVerticalSegments(heightLeft, uniformBottomWallH3D, 6.0, wallGirtSpacing3D);
 
       elements.push(
         <group 
@@ -2524,35 +5763,39 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
           position={[-w / 2 - 0.01, 0, zCenter - wSheet / 2]} 
           rotation={[0, -Math.PI / 2, 0]}
         >
-          {Array.from({ length: segmentsLeft }).map((_, j) => {
-            const yMin = j * segHLeft;
-            const yMax = (j + 1) * segHLeft;
+          {leftVertSegs.map((seg, j) => {
             const cStartX = isLeftGate ? cutStartZ : -1;
             const cEndX = isLeftGate ? cutEndZ : -1;
-            return render3DWallSheet(
-              `${keyLeft}_${j}`,
-              wSheet - overlapGap,
-              yMin,
-              yMax,
-              cStartX,
-              cEndX,
-              gateH,
-              i * effWidth,
-              specs.wallProfile || '7v Profile',
-              specs.wallColor || '#0089b6',
-              `${keyLeft}_${j}`,
-              undefined,
-              true,
-              isLast,
-              leftCutouts
+            const lapOutZ = j > 0 ? 0.003 : 0;
+            const segYMin = j > 0 ? Math.max(0, seg.yMin - 0.05) : seg.yMin;
+            const segYMax = j < leftVertSegs.length - 1 ? seg.yMax + 0.04 : seg.yMax;
+            return (
+              <group key={`${keyLeft}_${j}_lap`} position={[0, 0, lapOutZ]}>
+                {render3DWallSheet(
+                  `${keyLeft}_${j}`,
+                  wSheet - overlapGap,
+                  segYMin,
+                  segYMax,
+                  cStartX,
+                  cEndX,
+                  gateH,
+                  i * effWidth,
+                  specs.wallProfile || '7v Profile',
+                  specs.wallColor || '#0089b6',
+                  `${keyLeft}_${j}`,
+                  undefined,
+                  true,
+                  isLast,
+                  leftCutouts
+                )}
+              </group>
             );
           })}
         </group>
       );
       
       const keyRight = `wall_r_${i}`;
-      const segmentsRight = Math.ceil(heightRight / 6);
-      const segHRight = heightRight / segmentsRight;
+      const rightVertSegs = getWallColumnVerticalSegments(heightRight, uniformBottomWallH3D, 6.0, wallGirtSpacing3D);
  
       elements.push(
         <group 
@@ -2560,29 +5803,34 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
           position={[w / 2 + 0.01, 0, zCenter + wSheet / 2]} 
           rotation={[0, Math.PI / 2, 0]}
         >
-          {Array.from({ length: segmentsRight }).map((_, j) => {
-            const yMin = j * segHRight;
-            const yMax = (j + 1) * segHRight;
+          {rightVertSegs.map((seg, j) => {
             const cStartX = isRightGate ? wSheet - overlapGap - cutEndZ : -1;
             const cEndX = isRightGate ? wSheet - overlapGap - cutStartZ : -1;
             const sortedStartX = Math.min(cStartX, cEndX);
             const sortedEndX = Math.max(cStartX, cEndX);
-            return render3DWallSheet(
-              `${keyRight}_${j}`,
-              wSheet - overlapGap,
-              yMin,
-              yMax,
-              sortedStartX,
-              sortedEndX,
-              gateH,
-              -(i * effWidth + wSheet),
-              specs.wallProfile || '7v Profile',
-              specs.wallColor || '#0089b6',
-              `${keyRight}_${j}`,
-              undefined,
-              true,
-              isLast,
-              rightCutouts
+            const lapOutZ = j > 0 ? 0.003 : 0;
+            const segYMin = j > 0 ? Math.max(0, seg.yMin - 0.05) : seg.yMin;
+            const segYMax = j < rightVertSegs.length - 1 ? seg.yMax + 0.04 : seg.yMax;
+            return (
+              <group key={`${keyRight}_${j}_lap`} position={[0, 0, lapOutZ]}>
+                {render3DWallSheet(
+                  `${keyRight}_${j}`,
+                  wSheet - overlapGap,
+                  segYMin,
+                  segYMax,
+                  sortedStartX,
+                  sortedEndX,
+                  gateH,
+                  -(i * effWidth + wSheet),
+                  specs.wallProfile || '7v Profile',
+                  specs.wallColor || '#0089b6',
+                  `${keyRight}_${j}`,
+                  undefined,
+                  true,
+                  isLast,
+                  rightCutouts
+                )}
+              </group>
             );
           })}
         </group>
@@ -2594,7 +5842,6 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       const isLast = i === numXSheets - 1;
       const wSheet = isLast ? w - (numXSheets - 1) * effWidth : effWidth;
       const startX = -w / 2 + i * effWidth;
-      const endX = startX + wSheet;
       
       const overlapGap = 0.0;
       const wShape = Math.max(0.01, wSheet - overlapGap);
@@ -2602,15 +5849,11 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       let cutStartX = -1;
       let cutEndX = -1;
       let gateH = 0;
-      
-      if (specs.hasProfileGate !== false && isFrontGate) {
-          gateH = Math.min(3, h * 0.8);
-          const gateStartX = -gateWFront / 2;
-          const gateEndX = gateWFront / 2;
-          if (endX > gateStartX && startX < gateEndX) {
-              cutStartX = Math.max(0, gateStartX - startX);
-              cutEndX = Math.min(wShape, gateEndX - startX);
-          }
+
+      if (rollingShutter && isFrontGate && i >= rollingShutter.startCol && i <= rollingShutter.endCol) {
+        gateH = rollingShutter.gateHeight;
+        cutStartX = 0;
+        cutEndX = wShape;
       }
 
       // Sheet-aligned cutouts on Front & Back endwalls: openings occupy the full width [0, wShape] of their assigned vertical sheet column
@@ -2625,121 +5868,80 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       let cutStartXBack = -1;
       let cutEndXBack = -1;
       let gateHBack = 0;
-      
-      if (specs.hasProfileGate !== false && isBackGate) {
-          gateHBack = Math.min(3, h * 0.8);
-          const gateStartX = -gateWFront / 2;
-          const gateEndX = gateWFront / 2;
-          if (endX > gateStartX && startX < gateEndX) {
-              cutStartXBack = Math.max(0, gateStartX - startX);
-              cutEndXBack = Math.min(wShape, gateEndX - startX);
-          }
+
+      if (rollingShutter && isBackGate && i >= rollingShutter.startCol && i <= rollingShutter.endCol) {
+        gateHBack = rollingShutter.gateHeight;
+        cutStartXBack = 0;
+        cutEndXBack = wShape;
       }
 
       const maxHFront = Math.max(getWallTopY(startX), getWallTopY(startX + wShape));
-      const segmentsFront = Math.ceil(maxHFront / 6);
-      const segHFront = maxHFront / segmentsFront;
-      
-      const seamMeshesFront: any[] = [];
-      for (let j = 1; j < segmentsFront; j++) {
-         const cutY = j * segHFront;
-         const addSeam = (x1: number, x2: number) => {
-             if (x2 <= x1) return;
-             const sw = x2 - x1;
-             const cx = x1 + sw / 2;
-             seamMeshesFront.push(
-               <mesh key={`seam_${j}_${x1}`} position={[cx, cutY, -0.01]} receiveShadow>
-                 <boxGeometry args={[sw, 0.005, 0.01]} />
-                 <meshStandardMaterial color="#1a1a1a" roughness={0.9} />
-               </mesh>
-             );
-         };
-         if (cutY <= gateH && cutStartX >= 0 && cutEndX > cutStartX) {
-             addSeam(0, cutStartX);
-             addSeam(cutEndX, wShape);
-         } else {
-             addSeam(0, wShape);
-         }
-      }
+      const frontVertSegs = getWallColumnVerticalSegments(maxHFront, uniformBottomWallH3D, 6.0, wallGirtSpacing3D);
       
       elements.push(
         <group key={`wall_f_${i}`} position={[startX, 0, -0.01]}>
-          {Array.from({ length: segmentsFront }).map((_, j) => {
+          {frontVertSegs.map((seg, j) => {
              const keyFront = `wall_f_${i}_${j}`;
-             const yMin = j * segHFront;
-             const yMax = (j + 1) * segHFront;
-             return render3DWallSheet(
-               keyFront,
-               wShape,
-               yMin,
-               yMax,
-               cutStartX,
-               cutEndX,
-               gateH,
-               startX,
-               specs.wallProfile || '7v Profile',
-               specs.wallColor || '#0089b6',
-               keyFront,
-               (localX: number) => getWallTopY(startX + localX),
-               false,
-               isLast,
-               frontCutouts
+             const lapOutZ = j > 0 ? -0.003 : 0;
+             const segYMin = j > 0 ? Math.max(0, seg.yMin - 0.05) : seg.yMin;
+             const segYMax = j < frontVertSegs.length - 1 ? seg.yMax + 0.04 : seg.yMax;
+             return (
+               <group key={`${keyFront}_lap`} position={[0, 0, lapOutZ]}>
+                 {render3DWallSheet(
+                   keyFront,
+                   wShape,
+                   segYMin,
+                   segYMax,
+                   cutStartX,
+                   cutEndX,
+                   gateH,
+                   startX,
+                   specs.wallProfile || '7v Profile',
+                   specs.wallColor || '#0089b6',
+                   keyFront,
+                   (localX: number) => getWallTopY(startX + localX),
+                   false,
+                   isLast,
+                   frontCutouts
+                 )}
+               </group>
              );
             })}
-          {seamMeshesFront}
         </group>
       );
 
       const maxHBack = Math.max(getWallTopY(startX), getWallTopY(startX + wShape));
-      const segmentsBack = Math.ceil(maxHBack / 6);
-      const segHBack = maxHBack / segmentsBack;
-      const seamMeshesBack: any[] = [];
-      for (let j = 1; j < segmentsBack; j++) {
-         const cutY = j * segHBack;
-         const addSeam = (x1: number, x2: number) => {
-             if (x2 <= x1) return;
-             const sw = x2 - x1;
-             const cx = x1 + sw / 2;
-             seamMeshesBack.push(
-               <mesh key={`seam_${j}_${x1}`} position={[cx, cutY, +0.01]} receiveShadow>
-                 <boxGeometry args={[sw, 0.005, 0.01]} />
-                 <meshStandardMaterial color="#1a1a1a" roughness={0.9} />
-               </mesh>
-             );
-         };
-         if (cutY <= gateHBack && cutStartXBack >= 0 && cutEndXBack > cutStartXBack) {
-             addSeam(0, cutStartXBack);
-             addSeam(cutEndXBack, wShape);
-         } else {
-             addSeam(0, wShape);
-         }
-      }
+      const backVertSegs = getWallColumnVerticalSegments(maxHBack, uniformBottomWallH3D, 6.0, wallGirtSpacing3D);
 
       elements.push(
         <group key={`wall_b_${i}`} position={[startX, 0, l + 0.01]}>
-          {Array.from({ length: segmentsBack }).map((_, j) => {
+          {backVertSegs.map((seg, j) => {
              const keyBack = `wall_b_${i}_${j}`;
-             const yMin = j * segHBack;
-             const yMax = (j + 1) * segHBack;
-             return render3DWallSheet(
-               keyBack,
-               wShape,
-               yMin,
-               yMax,
-               cutStartXBack,
-               cutEndXBack,
-               gateHBack,
-               startX,
-               specs.wallProfile || '7v Profile',
-               specs.wallColor || '#0089b6',
-               keyBack,
-               (localX: number) => getWallTopY(startX + localX),
-               true,
-               isLast,
-               backCutouts
+             const lapOutZ = j > 0 ? 0.003 : 0;
+             const segYMin = j > 0 ? Math.max(0, seg.yMin - 0.05) : seg.yMin;
+             const segYMax = j < backVertSegs.length - 1 ? seg.yMax + 0.04 : seg.yMax;
+             return (
+               <group key={`${keyBack}_lap`} position={[0, 0, lapOutZ]}>
+                 {render3DWallSheet(
+                   keyBack,
+                   wShape,
+                   segYMin,
+                   segYMax,
+                   cutStartXBack,
+                   cutEndXBack,
+                   gateHBack,
+                   startX,
+                   specs.wallProfile || '7v Profile',
+                   specs.wallColor || '#0089b6',
+                   keyBack,
+                   (localX: number) => getWallTopY(startX + localX),
+                   true,
+                   isLast,
+                   backCutouts
+                 )}
+               </group>
              );
           })}
-          {seamMeshesBack}
         </group>
       );
     }
@@ -2774,6 +5976,8 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       edgeOffset = 0.010;
     }
 
+    const effW = is7v ? 1.188 : (is6v ? 0.99 : 1.0);
+    const targetSpan = isLast ? Math.max(wSheet, effW) : wSheet;
     const points: { x: number; y: number }[] = [];
     let currentX = 0;
 
@@ -2785,13 +5989,14 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       // Standard wave profile
       const stdPitch = 0.076;
       const stdHeight = 0.018;
-      const totalSteps = 200;
+      const totalSteps = Math.max(200, Math.ceil((targetSpan / stdPitch) * 16));
       for (let s = 1; s <= totalSteps; s++) {
-        const xVal = (s / totalSteps) * wSheet;
+        const xVal = (s / totalSteps) * targetSpan;
         const yVal = ((Math.sin((xVal / stdPitch) * Math.PI * 2 - Math.PI / 2) + 1) / 2) * stdHeight;
         points.push({ x: xVal, y: yVal });
       }
     } else {
+      const reqPeaks = Math.max(numPeaks, Math.ceil(targetSpan / pitch) + 2);
       const slopeW = (peakBaseW - peakTopW) / 2;
       const shortLegLen = 0.0181; // 18.1mm
       const stdLegLen = 0.0351;  // 35.1mm
@@ -2810,7 +6015,7 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       // Vertical step UP of 3mm to peakHeight
       points.push({ x: currentX, y: peakHeight });
 
-      for (let k = 0; k < numPeaks; k++) {
+      for (let k = 0; k < reqPeaks; k++) {
         if (k === 0) {
           // Top flat
           currentX += peakTopW;
@@ -2833,7 +6038,7 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
           points.push({ x: currentX, y: 0 });
         }
 
-        if (k < numPeaks - 1) {
+        if (k < reqPeaks - 1) {
           // Minor ribs in the pan: 26mm flat, 28mm rib, 25mm flat, 28mm rib, 26mm flat
           // Rib height is 3.5mm in the 3D visualizer to ensure clear visibility
           // Rib rises over 4mm, flat for 20mm, drops over 4mm
@@ -2873,55 +6078,61 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       points.push({ x: currentX, y: 0 });
     }
 
-    let adjustedWSheet = wSheet;
-    if (isLast) {
-      const idx = points.findIndex(p => p.x > wSheet);
-      if (idx !== -1) {
-        const cutY = points[idx - 1]
-          ? points[idx - 1].y + (wSheet - points[idx - 1].x) / (points[idx].x - points[idx - 1].x) * (points[idx].y - points[idx - 1].y)
-          : points[idx].y;
-        if (cutY > 0.001) {
-          for (let k = idx; k < points.length; k++) {
-            if (points[k].y <= 0.001) {
-              adjustedWSheet = points[k].x;
-              break;
-            }
+    // For cut terminal roof sheets (wSheet < effW), slice [effW - wSheet, effW] without reversing
+    // so the interior seam at px = wSheet (worldZ = sheetStart) mates continuously at exact rib pitch
+    // while the cut edge at px = 0 (worldZ = l) tucks cleanly under the gable barge flashing.
+    if (isLast && wSheet < effW - 0.0005) {
+      const shift = effW - wSheet;
+      const slicedPoints: { x: number; y: number }[] = [];
+      for (let k = 0; k < points.length; k++) {
+        const p = points[k];
+        const prev = k > 0 ? points[k - 1] : null;
+        if (p.x >= shift && p.x <= effW) {
+          if (prev && prev.x < shift) {
+            const t = (shift - prev.x) / (p.x - prev.x);
+            slicedPoints.push({ x: 0, y: prev.y + t * (p.y - prev.y) });
           }
-          if (adjustedWSheet === wSheet && points.length > 0) {
-            adjustedWSheet = points[points.length - 1].x;
+          slicedPoints.push({ x: p.x - shift, y: p.y });
+        } else if (p.x > effW) {
+          if (prev && prev.x <= effW) {
+            const t = (effW - prev.x) / (p.x - prev.x);
+            slicedPoints.push({ x: wSheet, y: prev.y + t * (p.y - prev.y) });
           }
+          break;
         }
       }
+      if (slicedPoints.length === 0) {
+        slicedPoints.push({ x: 0, y: 0 }, { x: wSheet, y: 0 });
+      } else {
+        if (slicedPoints[0].x > 1e-5) {
+          slicedPoints.unshift({ x: 0, y: slicedPoints[0].y });
+        }
+        if (slicedPoints[slicedPoints.length - 1].x < wSheet - 1e-5) {
+          slicedPoints.push({ x: wSheet, y: slicedPoints[slicedPoints.length - 1].y });
+        }
+      }
+      return slicedPoints;
     }
 
     const clippedPoints: { x: number; y: number }[] = [];
     for (let k = 0; k < points.length; k++) {
       const p = points[k];
-      if (p.x <= adjustedWSheet) {
+      if (p.x <= wSheet) {
         clippedPoints.push(p);
       } else {
         const prev = points[k - 1];
-        if (prev && prev.x < adjustedWSheet) {
-          const ratio = (adjustedWSheet - prev.x) / (p.x - prev.x);
+        if (prev && prev.x < wSheet) {
+          const ratio = (wSheet - prev.x) / (p.x - prev.x);
           const intersectedY = prev.y + ratio * (p.y - prev.y);
-          clippedPoints.push({ x: adjustedWSheet, y: intersectedY });
+          clippedPoints.push({ x: wSheet, y: intersectedY });
         }
         break;
       }
     }
 
-    if (clippedPoints.length > 0 && clippedPoints[clippedPoints.length - 1].x < adjustedWSheet) {
+    if (clippedPoints.length > 0 && clippedPoints[clippedPoints.length - 1].x < wSheet) {
       const last = clippedPoints[clippedPoints.length - 1];
-      clippedPoints.push({ x: adjustedWSheet, y: last.y });
-    }
-
-    if (isLast) {
-      const reversedPoints = clippedPoints.map(p => ({
-        x: adjustedWSheet - p.x,
-        y: p.y
-      }));
-      reversedPoints.sort((a, b) => a.x - b.x);
-      return reversedPoints;
+      clippedPoints.push({ x: wSheet, y: last.y });
     }
 
     return clippedPoints;
@@ -3402,58 +6613,59 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
                   if (segD <= 0.002) return null;
                   const locX = -length / 2 + sStart + segD / 2;
                   const segKey = `${key}_seg_${j}_${subIdx}`;
+                  // If a tiny (< 0.35m) sliver sits adjacent to a turbo vent cut and has no explicit override,
+                  // inherit the color of the immediately adjoining main roof sheet segment so no unclickable blue strip remains.
+                  let colorLookupKey = segKey;
+                  if (isVentSheet && segD < 0.35 && !panelColors[segKey]) {
+                    if (Math.abs(sEnd - endVal) < 0.01 && j + 1 < boundaries.length - 1) {
+                      colorLookupKey = `${key}_seg_${j + 1}_0`;
+                    } else if (Math.abs(sStart - startVal) < 0.01 && j > 0) {
+                      colorLookupKey = `${key}_seg_${j - 1}_0`;
+                    }
+                  }
+                  const roofPanelShape = createTrapezoidalShape(wSheet - overlapGap, specs.roofProfile || '7v Profile', isLast);
+                  const resolvedRoofColor = getPanelColor(colorLookupKey, specs.roofColor || '#0089b6', 'roof', specs, panelColors);
                   return (
                     <group key={`sub_${subIdx}_${isSkylight ? 'poly' : 'metal'}_${isVentSheet ? 'vent' : 'solid'}`}>
-                      <mesh receiveShadow 
-                        position={[-length / 2 + sStart, 0, (wSheet - overlapGap) / 2]} 
+                      <RoofSubSheetMesh
+                        shape={roofPanelShape}
+                        shapeKey={`${(wSheet - overlapGap).toFixed(4)}_${specs.roofProfile || '7v Profile'}_${isLast}`}
+                        depth={segD - overlapGap}
+                        position={[-length / 2 + sStart, 0, (wSheet - overlapGap) / 2]}
                         rotation={[0, Math.PI / 2, 0]}
-                        onClick={(e) => handlePanelClick(e, segKey, isSkylight ? 'transparent' : (specs.roofColor || '#0089b6'), 'roof')}
-                      >
-                        <extrudeGeometry args={[
-                          createTrapezoidalShape(wSheet - overlapGap, specs.roofProfile || '7v Profile', isLast),
-                          { depth: segD - overlapGap, bevelEnabled: false }
-                        ]} />
-                        {isSkylight ? (
-                          <meshStandardMaterial key="poly-mat" color="#e0f2fe" roughness={0.1} metalness={0.1} transparent={true} opacity={0.6} depthWrite={false} side={THREE.DoubleSide} />
-                        ) : (
-                          <meshStandardMaterial 
-                            key="roof-mat"
-                            color={getPanelColor(segKey, specs.roofColor || '#0089b6', 'roof', specs, panelColors)} 
-                            metalness={0.6} 
-                            roughness={0.3} 
-                            transparent={false}
-                            opacity={1}
-                            depthWrite={true}
-                            envMapIntensity={1.2} 
-                            side={THREE.DoubleSide}
-                          />
-                        )}
-                      </mesh>
-                      {/* Real-time Insulation layer beneath Roof Panel */}
-                      {specs.hasInsulation !== false && !isSkylight && (
-                        <mesh position={[locX, -0.012, 0]} receiveShadow>
-                          <boxGeometry args={[segD - overlapGap, 0.003, wSheet - overlapGap]} />
-                          <meshStandardMaterial
-                            color="#f8fafc"
-                            roughness={0.18}
-                            metalness={0.88}
-                            map={bubbleTex}
-                            bumpMap={bubbleTex}
-                            bumpScale={0.03}
-                            side={THREE.DoubleSide}
-                            envMapIntensity={1.5}
-                          />
-                        </mesh>
-                      )}
+                        isSkylight={isSkylight}
+                        colorHex={resolvedRoofColor}
+                        onClick={(e) =>
+                          handlePanelClick(
+                            e,
+                            segKey,
+                            isSkylight ? 'transparent' : (specs.roofColor || '#0089b6'),
+                            'roof',
+                            { lengthM: segD, widthM: wSheet, isSkylight, isVentSheet }
+                          )
+                        }
+                      />
+                      {/* Silver Air Bubble Insulation layer beneath Roof Panel (extended cleanly to meet at center ridge x=0 with zero gap!) */}
+                      {specs.hasInsulation !== false && !isSkylight && (() => {
+                        const ridgeInsulExt = (modelPurlinYOffset + 0.075 - 0.012) * Math.tan(Math.abs(angle)) + 0.008;
+                        const extendsAtUpper = (keyPrefix === 'd1' || keyPrefix === 'm2') && sEnd >= length - 0.005;
+                        const extendsAtLower = (keyPrefix === 'd2' || keyPrefix === 'm3') && sStart <= 0.005;
+                        const insulLen = segD - overlapGap + (extendsAtUpper ? ridgeInsulExt : 0) + (extendsAtLower ? ridgeInsulExt : 0);
+                        const insulLocX = locX + (extendsAtUpper ? ridgeInsulExt / 2 : 0) - (extendsAtLower ? ridgeInsulExt / 2 : 0);
+                        return (
+                          <mesh position={[insulLocX, -0.012, 0]} receiveShadow material={resources.bubbleMat} dispose={null}>
+                            <boxGeometry args={[insulLen, 0.003, wSheet - overlapGap]} />
+                          </mesh>
+                        );
+                      })()}
                       {/* Real-time Snow Accumulation layer on Roof Panel */}
                       {weatherType === 'snow' && !isSkylight && (() => {
                         const is7v = specs.roofProfile === '7v Profile';
                         const is6v = specs.roofProfile === '6v Profile';
                         const peakHeight = is7v ? 0.029 : (is6v ? 0.035 : 0.018);
                         return (
-                          <mesh position={[locX, peakHeight + 0.01, 0]}>
+                          <mesh position={[locX, peakHeight + 0.01, 0]} material={resources.snowMat} dispose={null}>
                             <boxGeometry args={[segD - overlapGap + 0.01, 0.02, wSheet - overlapGap + 0.01]} />
-                            <meshStandardMaterial color="#ffffff" roughness={0.9} metalness={0.0} />
                           </mesh>
                         );
                       })()}
@@ -3468,43 +6680,50 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     });
   };
 
-  // Unified Gutter coordinate calculations across all roof types
-  let gutterL_X = -w / 2 - 0.3;
-  let gutterR_X = w / 2 + 0.3;
+  // Unified Gutter & Wall Exterior coordinate calculations across all roof types
+  const wallOuterOffset = 0.01 + (specs.wallProfile === 'Standard' ? 0.018 : 0.030);
+  const gutterW = 0.24;
+  const gutterH = 0.22;
+  const gutterBackClearance = wallOuterOffset + 0.012; // Clears corrugated wall ribs & corner flashing cleanly
+  let gutterL_X = -w / 2 - gutterBackClearance - gutterW / 2;
+  let gutterR_X = w / 2 + gutterBackClearance + gutterW / 2;
   let gutterY = h + 0.35;
 
   if (specs.roofType === 'Curved') {
+    const roofH = (w / 2) * (specs.roofSlope / 100) * 1.5;
     const basePurlinTopOffset = modelPurlinYOffset + 0.075;
-    gutterL_X = -w / 2 - modelEaveOverhang - 0.05;
-    gutterR_X = w / 2 + modelEaveOverhang + 0.05;
-    gutterY = h + basePurlinTopOffset - 0.1 - 0.15;
+    const tLeft = -modelEaveOverhang / w;
+    const yArcLeft = h + 4 * roofH * (tLeft - tLeft * tLeft);
+    const slopeLeft = (4 * roofH / w) * (1 - 2 * tLeft);
+    const thetaLeft = Math.atan(slopeLeft);
+    const yEaveLeft = yArcLeft + basePurlinTopOffset * Math.cos(thetaLeft);
+    gutterL_X = -w / 2 - gutterBackClearance - gutterW / 2;
+    gutterR_X = w / 2 + gutterBackClearance + gutterW / 2;
+    gutterY = yEaveLeft - 0.015 - gutterH / 2;
   } else if (specs.roofType === 'Single Slope') {
     const totRoofH = w * (specs.roofSlope / 100);
     const angle = Math.atan(totRoofH / w);
     const panelYOffset = modelPurlinYOffset + 0.075;
-    const X_eave = -w / 2 - modelEaveOverhang * Math.cos(angle) - 0.1 * Math.sin(angle);
-    const Y_eave = h + panelYOffset - modelEaveOverhang * Math.sin(angle);
-    gutterL_X = X_eave - 0.05;
-    gutterR_X = w / 2 + 0.3; // Unused for Single Slope
-    gutterY = Y_eave - 0.15;
+    const Y_eave = h + panelYOffset * Math.cos(angle) - modelEaveOverhang * Math.sin(angle);
+    gutterL_X = -w / 2 - gutterBackClearance - gutterW / 2;
+    gutterR_X = w / 2 + gutterBackClearance + gutterW / 2; // Unused for Single Slope
+    gutterY = Y_eave - 0.015 - gutterH / 2;
   } else if (specs.roofType === 'Multi-Sloped Hut') {
     const h_steep = (w / 4) * (specs.roofSlope * 1.5 / 100);
     const a_steep = Math.atan(h_steep / (w / 4));
     const offsetSteep = modelPurlinYOffset + 0.075;
-    const X_eave = -w / 2 - modelEaveOverhang * Math.cos(a_steep);
-    const Y_eave = h + offsetSteep - modelEaveOverhang * Math.sin(a_steep);
-    gutterL_X = X_eave - 0.05;
-    gutterR_X = w / 2 + modelEaveOverhang * Math.cos(a_steep) + 0.05;
-    gutterY = Y_eave - 0.15;
+    const Y_eave = h + offsetSteep * Math.cos(a_steep) - modelEaveOverhang * Math.sin(a_steep);
+    gutterL_X = -w / 2 - gutterBackClearance - gutterW / 2;
+    gutterR_X = w / 2 + gutterBackClearance + gutterW / 2;
+    gutterY = Y_eave - 0.015 - gutterH / 2;
   } else {
     const roofH = (w / 2) * (specs.roofSlope / 100);
     const angle = Math.atan(roofH / (w / 2));
     const panelYOffset = modelPurlinYOffset + 0.075;
-    const X_eave = -w / 2 - modelEaveOverhang * Math.cos(angle);
-    const Y_eave = h + panelYOffset - modelEaveOverhang * Math.sin(angle);
-    gutterL_X = X_eave - 0.05;
-    gutterR_X = w / 2 + modelEaveOverhang * Math.cos(angle) + 0.05;
-    gutterY = Y_eave - 0.15;
+    const Y_eave = h + panelYOffset * Math.cos(angle) - modelEaveOverhang * Math.sin(angle);
+    gutterL_X = -w / 2 - gutterBackClearance - gutterW / 2;
+    gutterR_X = w / 2 + gutterBackClearance + gutterW / 2;
+    gutterY = Y_eave - 0.015 - gutterH / 2;
   }
 
   const roofPanels = [];
@@ -3549,14 +6768,14 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     roofPanels.push(...renderRoofPanelArea('m4', cx4, cy4, rl_steep + modelEaveOverhang, -a_steep));
   } else if (specs.roofType === 'Curved') {
     const roofH = (w / 2) * (specs.roofSlope / 100) * 1.5;
-    
-    const roofEffWidth = specs.roofProfile === '6v Profile' ? 0.99 : (specs.roofProfile === '7v Profile' ? 1.188 : 1.0);
+    const roofProfile3D = specs.roofProfile || '7v Profile';
+    const roofEffWidth = roofProfile3D === '6v Profile' ? 0.99 : (roofProfile3D === '7v Profile' ? 1.188 : 1.0);
     const numSheets = Math.ceil(l / roofEffWidth - 0.001);
 
     const roofSlopeFactor = Math.sqrt(1 + Math.pow(specs.roofSlope / 100, 2));
-    const sheetLengthRoof = (specs.width / 2) * roofSlopeFactor; 
+    const sheetLengthRoof = (specs.width / 2) * roofSlopeFactor;
     const roofSegments = Math.ceil(sheetLengthRoof / 6);
-    const totalSegs = roofSegments * 2; 
+    const totalSegs = roofSegments * 2;
 
     const basePurlinTopOffset = modelPurlinYOffset + 0.075;
 
@@ -3581,32 +6800,37 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     const I1 = { x: 0, y: yCtrlInner };
     const I2 = { x: xEaveRight, y: yEaveRight };
 
-    const O0 = { x: I0.x - 0.003 * Math.sin(thetaLeft), y: I0.y + 0.003 * Math.cos(thetaLeft) };
-    const O1 = { x: I1.x, y: I1.y + 0.003 };
-    const O2 = { x: I2.x - 0.003 * Math.sin(thetaRight), y: I2.y + 0.003 * Math.cos(thetaRight) };
-
-    const getQuadPoint = (p0: any, p1: any, p2: any, t: number) => {
+    const evalQuad = (t: number) => {
       const invT = 1 - t;
-      return {
-        x: invT * invT * p0.x + 2 * invT * t * p1.x + t * t * p2.x,
-        y: invT * invT * p0.y + 2 * invT * t * p1.y + t * t * p2.y
-      };
-    };
-    
-    const getQuadControlPoint = (p0: any, p1: any, p2: any, t0: number, t1: number) => {
-      const c0 = (1 - t0) * (1 - t1);
-      const c1 = (1 - t0) * t1 + t0 * (1 - t1);
-      const c2 = t0 * t1;
-      return {
-        x: c0 * p0.x + c1 * p1.x + c2 * p2.x,
-        y: c0 * p0.y + c1 * p1.y + c2 * p2.y
-      };
+      const x = invT * invT * I0.x + 2 * invT * t * I1.x + t * t * I2.x;
+      const y = invT * invT * I0.y + 2 * invT * t * I1.y + t * t * I2.y;
+      const dx = 2 * invT * (I1.x - I0.x) + 2 * t * (I2.x - I1.x);
+      const dy = 2 * invT * (I1.y - I0.y) + 2 * t * (I2.y - I1.y);
+      const len = Math.hypot(dx, dy) || 1;
+      // Tangent goes left-to-right (dx > 0); outward arch normal points upward (-dy, +dx) / len
+      return { x, y, nx: -dy / len, ny: dx / len };
     };
 
-    const purlinSpacingLocal = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
-    const baseRuns = Math.max(1, Math.round((w * 1.1) / purlinSpacingLocal));
-    const runsCurved = Math.ceil(baseRuns / totalSegs) * totalSegs;
     const t_boundaries = Array.from({ length: totalSegs + 1 }).map((_, j) => j / totalSegs);
+    const segStationSets: { stations: CurvedArchStation[]; arcLen: number }[] = [];
+    for (let j = 0; j < totalSegs; j++) {
+      const t0 = t_boundaries[j];
+      const t1 = t_boundaries[j + 1];
+      const steps = 14;
+      const stations: CurvedArchStation[] = [];
+      let accumS = 0;
+      let prevPt: { x: number; y: number } | null = null;
+      for (let s = 0; s <= steps; s++) {
+        const tVal = t0 + ((t1 - t0) * s) / steps;
+        const ev = evalQuad(tVal);
+        if (prevPt) {
+          accumS += Math.hypot(ev.x - prevPt.x, ev.y - prevPt.y);
+        }
+        stations.push({ x: ev.x, y: ev.y, nx: ev.nx, ny: ev.ny, s: accumS });
+        prevPt = { x: ev.x, y: ev.y };
+      }
+      segStationSets.push({ stations, arcLen: accumS });
+    }
 
     const curvedPolyColSet = new Set(getPolycarbonateColIndices(numSheets, l, roofEffWidth));
 
@@ -3624,58 +6848,33 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       }
 
       const isSkylight = specs.hasPolySheets !== false && curvedPolyColSet.has(i);
-      const overlapGap = 0.0;
 
       return (
         <group key={`curved_col_${i}`} position={[0, 0, zStart]}>
-          {Array.from({ length: totalSegs }).map((_, j) => {
+          {segStationSets.map(({ stations, arcLen }, j) => {
             const key = `curved_sheet_${i}_seg_${j}`;
-            const t0 = t_boundaries[j];
-            const t1 = t_boundaries[j+1];
-             
-            const is = getQuadPoint(I0, I1, I2, t0);
-            const ic = getQuadControlPoint(I0, I1, I2, t0, t1);
-            const ie = getQuadPoint(I0, I1, I2, t1);
-
-            const os = getQuadPoint(O0, O1, O2, t0);
-            const oc = getQuadControlPoint(O0, O1, O2, t0, t1);
-            const oe = getQuadPoint(O0, O1, O2, t1);
-
-            const curveShape = new THREE.Shape();
-            curveShape.moveTo(is.x, is.y);
-            curveShape.quadraticCurveTo(ic.x, ic.y, ie.x, ie.y);
-            curveShape.lineTo(oe.x, oe.y);
-            curveShape.quadraticCurveTo(oc.x, oc.y, os.x, os.y);
-            curveShape.closePath();
-
+            const resolvedCurvedColor = getPanelColor(key, specs.roofColor || '#0089b6', 'roof', specs, panelColors);
             return (
-              <group key={`${key}_${isSkylight ? 'poly' : 'metal'}`}>
-                <mesh receiveShadow 
-                  onClick={(e) => handlePanelClick(e, key, isSkylight ? 'transparent' : (specs.roofColor || '#0089b6'), 'roof')}
-                >
-                  <extrudeGeometry args={[curveShape, { depth: Math.max(0.01, wSheet - overlapGap), bevelEnabled: false }]} />
-                  {isSkylight ? (
-                    <meshStandardMaterial key="curved-poly-mat" color="#e0f2fe" roughness={0.1} metalness={0.1} transparent={true} opacity={0.6} depthWrite={false} side={THREE.DoubleSide} />
-                  ) : (
-                    <meshStandardMaterial key="curved-roof-mat" color={getPanelColor(key, specs.roofColor || '#0089b6', 'roof', specs, panelColors)} metalness={0.6} roughness={0.3} transparent={false} opacity={1} depthWrite={true} bumpMap={getRoofTexture(wSheet, zStart)} envMapIntensity={1.2} bumpScale={0.025} side={THREE.DoubleSide} />
-                  )}
-                </mesh>
-                {specs.hasInsulation !== false && !isSkylight && (
-                  <mesh receiveShadow position={[0, -0.005, 0]}>
-                    <extrudeGeometry args={[curveShape, { depth: Math.max(0.01, wSheet - overlapGap), bevelEnabled: false }]} />
-                    <meshStandardMaterial
-                      color="#f8fafc"
-                      roughness={0.18}
-                      metalness={0.88}
-                      map={bubbleTex}
-                      bumpMap={bubbleTex}
-                      bumpScale={0.03}
-                      side={THREE.DoubleSide}
-                      envMapIntensity={1.5}
-                    />
-                  </mesh>
-                )}
-              </group>
+              <CurvedRoofSubSheetMesh
+                key={`${key}_${isSkylight ? 'poly' : 'metal'}`}
+                wSheet={Math.max(0.01, wSheet)}
+                profileType={roofProfile3D}
+                isLast={isLast}
+                stations={stations}
+                shapeKey={`${w}_${h}_${specs.roofSlope}_${modelPurlinYOffset}_${modelEaveOverhang}_${totalSegs}_${j}_${roofProfile3D}`}
+                isSkylight={isSkylight}
+                colorHex={resolvedCurvedColor}
+                hasInsulation={specs.hasInsulation !== false}
+                onClick={(e) =>
+                  handlePanelClick(
+                    e,
+                    key,
+                    isSkylight ? 'transparent' : (specs.roofColor || '#0089b6'),
+                    'roof',
+                    { lengthM: arcLen, widthM: wSheet, isSkylight }
+                  )
+                }
+              />
             );
           })}
         </group>
@@ -3702,96 +6901,374 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
   }
 
   const ancillaryElements = [];
+
+  // Pre-compute conflict-free 6m-interval box downpipe Z positions for Left & Right sides (shared with WeatherEffects)
+  const downpipeZBySide = computeConflictFreeDownpipeZBySide(specs);
   
   if (specs.hasRoof !== false && specs.hasGutters !== false) {
-    const renderGutter = (keyStr: string, x: number, y: number, zLen: number) => {
+    const gWallT = 0.022;
+    const renderGutter = (keyStr: string, x: number, y: number, zLen: number, outletZList: number[]) => {
       const gColor = specs.gutterColor || '#0089b6';
+      const holeW = 0.10; // Matches 100mm downpipe X width
+      const holeZ = 0.12; // Matches 120mm downpipe Z length
+      const sideStripW = Math.max(0.01, (gutterW - holeW) / 2);
+      const floorY = -gutterH / 2 + gWallT / 2;
+
+      // Split gutter bottom floor into solid segments around each rectangular down-take opening
+      const validOutlets = outletZList
+        .filter((pz) => pz > holeZ / 2 + gWallT && pz < zLen - holeZ / 2 - gWallT)
+        .sort((a, b) => a - b);
+
+      const floorSegments: { zStart: number; zEnd: number }[] = [];
+      let cursorZ = 0;
+      for (const pz of validOutlets) {
+        const hStart = pz - holeZ / 2;
+        const hEnd = pz + holeZ / 2;
+        if (hStart > cursorZ + 0.002) {
+          floorSegments.push({ zStart: cursorZ, zEnd: hStart });
+        }
+        cursorZ = Math.max(cursorZ, hEnd);
+      }
+      if (zLen > cursorZ + 0.002) {
+        floorSegments.push({ zStart: cursorZ, zEnd: zLen });
+      }
+
       return (
-        <group key={keyStr} position={[x, y, zLen / 2]}>
-           <mesh receiveShadow position={[0, -0.15, 0]}>
-              <boxGeometry args={[0.3, 0.05, zLen]} />
-              <meshStandardMaterial color={gColor} roughness={0.7} />
+        <group
+          key={keyStr}
+          position={[x, y, zLen / 2]}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectProduct?.({
+              id: keyStr,
+              title: 'Eave Rainwater Gutter',
+              category: 'Accessory',
+              subtitle: keyStr.includes('_L') ? 'Left Eave Run' : 'Right Eave Run',
+              specColorKey: 'gutterColor',
+              defaultColor: '#0089b6',
+              specsList: [
+                { label: 'Profile', value: 'Box-Section Eave Gutter with Punched Down-Take Outlets' },
+                { label: 'Cross-Section', value: '240 mm W × 220 mm H' },
+                { label: 'Run Length', value: fmtLen3D(zLen) },
+                { label: 'Down-Take Holes', value: `${validOutlets.length} × (100 × 120 mm Outlet Dropper)` },
+                { label: 'Material', value: '0.50 mm Color-Coated Galvalume Steel' },
+                { label: 'Mounting', value: 'Exterior Eave Fascia (Clear of Wall Ribs & Corner Trim)' },
+              ],
+            });
+          }}
+        >
+           {/* Gutter bottom floor segments punched open at every downpipe outlet (RAL 7035 interior trough) */}
+           {floorSegments.map((seg, idx) => {
+             const segLen = seg.zEnd - seg.zStart;
+             const segMidLocalZ = (seg.zStart + seg.zEnd) / 2 - zLen / 2;
+             return (
+               <mesh
+                 key={`gfloor_${idx}`}
+                 receiveShadow
+                 position={[0, floorY, segMidLocalZ]}
+                 material={resources.getAccessoryBoxMaterials(gColor, [2], 0.65, 0.25)}
+                 dispose={null}
+               >
+                 <boxGeometry args={[gutterW, gWallT, segLen]} />
+               </mesh>
+             );
+           })}
+           {/* Side strips & recessed dark drainage opening throat around every down-take hole */}
+           {validOutlets.map((pz, idx) => {
+             const localZ = pz - zLen / 2;
+             return (
+               <group key={`ghole_${idx}`} position={[0, floorY, localZ]}>
+                 {/* Left & Right floor flanges framing the 100x120mm cutout (RAL 7035 top trough surface) */}
+                 <mesh
+                   receiveShadow
+                   position={[-(holeW / 2 + sideStripW / 2), 0, 0]}
+                   material={resources.getAccessoryBoxMaterials(gColor, [2], 0.65, 0.25)}
+                   dispose={null}
+                 >
+                   <boxGeometry args={[sideStripW, gWallT, holeZ]} />
+                 </mesh>
+                 <mesh
+                   receiveShadow
+                   position={[holeW / 2 + sideStripW / 2, 0, 0]}
+                   material={resources.getAccessoryBoxMaterials(gColor, [2], 0.65, 0.25)}
+                   dispose={null}
+                 >
+                   <boxGeometry args={[sideStripW, gWallT, holeZ]} />
+                 </mesh>
+                 {/* Visible dark rectangular drainage opening hole inside gutter floor */}
+                 <mesh position={[0, -0.002, 0]}>
+                   <boxGeometry args={[holeW - 0.004, gWallT + 0.008, holeZ - 0.004]} />
+                   <meshStandardMaterial color="#090d16" roughness={0.95} metalness={0.1} />
+                 </mesh>
+                 {/* Subtle raised galvanized outlet strainer rim around opening */}
+                 <mesh position={[0, gWallT / 2 + 0.002, -holeZ / 2]}>
+                   <boxGeometry args={[holeW + 0.012, 0.005, 0.006]} />
+                   <meshStandardMaterial color="#334155" roughness={0.5} metalness={0.7} />
+                 </mesh>
+                 <mesh position={[0, gWallT / 2 + 0.002, holeZ / 2]}>
+                   <boxGeometry args={[holeW + 0.012, 0.005, 0.006]} />
+                   <meshStandardMaterial color="#334155" roughness={0.5} metalness={0.7} />
+                 </mesh>
+                 <mesh position={[-holeW / 2, gWallT / 2 + 0.002, 0]}>
+                   <boxGeometry args={[0.006, 0.005, holeZ + 0.012]} />
+                   <meshStandardMaterial color="#334155" roughness={0.5} metalness={0.7} />
+                 </mesh>
+                 <mesh position={[holeW / 2, gWallT / 2 + 0.002, 0]}>
+                   <boxGeometry args={[0.006, 0.005, holeZ + 0.012]} />
+                   <meshStandardMaterial color="#334155" roughness={0.5} metalness={0.7} />
+                 </mesh>
+               </group>
+             );
+           })}
+           {/* Gutter inner wall (-X exterior facing building, +X inside trough = RAL 7035) */}
+           <mesh
+             receiveShadow
+             position={[-gutterW / 2 + gWallT / 2, 0, 0]}
+             material={resources.getAccessoryBoxMaterials(gColor, [0], 0.65, 0.25)}
+             dispose={null}
+           >
+              <boxGeometry args={[gWallT, gutterH, zLen]} />
            </mesh>
-           <mesh receiveShadow position={[-0.125, 0, 0]}>
-              <boxGeometry args={[0.05, 0.3, zLen]} />
-              <meshStandardMaterial color={gColor} roughness={0.7} />
+           {/* Gutter outer fascia wall (+X exterior paint, -X inside trough = RAL 7035) */}
+           <mesh
+             receiveShadow
+             position={[gutterW / 2 - gWallT / 2, 0, 0]}
+             material={resources.getAccessoryBoxMaterials(gColor, [1], 0.65, 0.25)}
+             dispose={null}
+           >
+              <boxGeometry args={[gWallT, gutterH, zLen]} />
            </mesh>
-           <mesh receiveShadow position={[0.125, 0, 0]}>
-              <boxGeometry args={[0.05, 0.3, zLen]} />
-              <meshStandardMaterial color={gColor} roughness={0.7} />
+           {/* Front & back closed gutter stop-ends (inside faces RAL 7035) */}
+           <mesh
+             receiveShadow
+             position={[0, 0, -zLen / 2 + gWallT / 2]}
+             material={resources.getAccessoryBoxMaterials(gColor, [4], 0.65, 0.25)}
+             dispose={null}
+           >
+              <boxGeometry args={[gutterW, gutterH, gWallT]} />
+           </mesh>
+           <mesh
+             receiveShadow
+             position={[0, 0, zLen / 2 - gWallT / 2]}
+             material={resources.getAccessoryBoxMaterials(gColor, [5], 0.65, 0.25)}
+             dispose={null}
+           >
+              <boxGeometry args={[gutterW, gutterH, gWallT]} />
            </mesh>
         </group>
       );
     };
 
     // Left Gutter
-    ancillaryElements.push(renderGutter("gutter_L", gutterL_X, gutterY, l));
+    ancillaryElements.push(renderGutter("gutter_L", gutterL_X, gutterY, l, downpipeZBySide.Left));
 
     // Right Gutter
     if (specs.roofType !== 'Single Slope') {
-      ancillaryElements.push(renderGutter("gutter_R", gutterR_X, gutterY, l));
+      ancillaryElements.push(renderGutter("gutter_R", gutterR_X, gutterY, l, downpipeZBySide.Right));
     }
   }
 
-  if (specs.hasRoof !== false && specs.hasRidgeCap !== false) {
+  const gableOutZShared = wallOuterOffset + 0.008; // Clears wall ribs & corner flashing cleanly
+  const gableThickShared = 0.015;
+
+  if (specs.hasRoof !== false && specs.hasRidgeCap !== false && specs.roofType !== 'Single Slope') {
     const rCapColor = specs.ridgeCapColor || '#0089b6';
     const isStandard = specs.roofProfile === 'Standard';
     const peakHeight = isStandard ? 0.018 : 0.030;
-    const renderInvertedVRidge = (keyStr: string, x: number, y: number, zLen: number, angle: number, offset: number) => (
-      <group key={keyStr} position={[x, y + offset + peakHeight, l / 2]}>
-        <mesh position={[-0.2, -0.01, 0]} rotation={[0, 0, angle]}>
-           <boxGeometry args={[0.5, 0.01, zLen]} />
-           <meshStandardMaterial color={rCapColor} roughness={0.7} />
-        </mesh>
-        <mesh position={[0.2, -0.01, 0]} rotation={[0, 0, -angle]}>
-           <boxGeometry args={[0.5, 0.01, zLen]} />
-           <meshStandardMaterial color={rCapColor} roughness={0.7} />
-        </mesh>
-      </group>
-    );
+    const ridgeThick = 0.010;
+    const ridgeWingLen = 0.34;
+    const ridgeLipDrop = 0.012; // Subtle downturned outer hem, stays strictly above sheet valleys
+    const ridgeZLen = l + 2 * (gableOutZShared + gableThickShared);
+    const ridgeZStart = -(gableOutZShared + gableThickShared);
+
+    // True continuous mitered inverted-V PEB plain ridge cap extruded along building length
+    const renderInvertedVRidge = (
+      keyStr: string,
+      vx: number,
+      vy: number,
+      zLen: number,
+      angleLeft: number,
+      angleRight: number,
+      offset: number
+    ) => {
+      const dTop = offset + peakHeight;
+      const dOuter = dTop + ridgeThick;
+
+      const nLx = -Math.sin(angleLeft);
+      const nLy = Math.cos(angleLeft);
+      const nRx = -Math.sin(angleRight);
+      const nRy = Math.cos(angleRight);
+      const det = nLx * nRy - nLy * nRx;
+
+      const solveApex = (dist: number) => {
+        if (Math.abs(det) < 1e-5) {
+          return { x: dist * nLx, y: dist * nLy };
+        }
+        return {
+          x: (dist * nRy - dist * nLy) / det,
+          y: (nLx * dist - nRx * dist) / det,
+        };
+      };
+
+      const inA = solveApex(dTop);
+      const outA = solveApex(dOuter);
+
+      // Wing unit directions pointing away from the ridge apex along each slope
+      const dirLx = -Math.cos(angleLeft);
+      const dirLy = -Math.sin(angleLeft);
+      const dirRx = Math.cos(angleRight);
+      const dirRy = Math.sin(angleRight);
+
+      const inL = { x: inA.x + ridgeWingLen * dirLx, y: inA.y + ridgeWingLen * dirLy };
+      const inR = { x: inA.x + ridgeWingLen * dirRx, y: inA.y + ridgeWingLen * dirRy };
+      const outL = { x: inL.x + nLx * ridgeThick, y: inL.y + nLy * ridgeThick };
+      const outR = { x: inR.x + nRx * ridgeThick, y: inR.y + nRy * ridgeThick };
+
+      // Turned-down outer edge hem lips
+      const lipInL = { x: inL.x - nLx * ridgeLipDrop, y: inL.y - nLy * ridgeLipDrop };
+      const lipOutL = { x: lipInL.x + dirLx * ridgeThick, y: lipInL.y + dirLy * ridgeThick };
+      const lipInR = { x: inR.x - nRx * ridgeLipDrop, y: inR.y - nRy * ridgeLipDrop };
+      const lipOutR = { x: lipInR.x + dirRx * ridgeThick, y: lipInR.y + dirRy * ridgeThick };
+
+      const ridgeShape = new THREE.Shape();
+      ridgeShape.moveTo(lipInL.x, lipInL.y);
+      ridgeShape.lineTo(inL.x, inL.y);
+      ridgeShape.lineTo(inA.x, inA.y);
+      ridgeShape.lineTo(inR.x, inR.y);
+      ridgeShape.lineTo(lipInR.x, lipInR.y);
+      ridgeShape.lineTo(lipOutR.x, lipOutR.y);
+      ridgeShape.lineTo(outR.x, outR.y);
+      ridgeShape.lineTo(outA.x, outA.y);
+      ridgeShape.lineTo(outL.x, outL.y);
+      ridgeShape.lineTo(lipOutL.x, lipOutL.y);
+      ridgeShape.closePath();
+
+      return (
+        <DualFinishExtrudeMesh
+          key={keyStr}
+          shape={ridgeShape}
+          depth={zLen}
+          colorHex={rCapColor}
+          axis="y"
+          interiorSign={-1}
+          position={[vx, vy, ridgeZStart]}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectProduct?.({
+              id: keyStr,
+              title: 'Plain Ridge Cap Flashing',
+              category: 'Accessory',
+              subtitle: `Continuous Mitered Inverted-V Ridge`,
+              specColorKey: 'ridgeCapColor',
+              defaultColor: '#0089b6',
+              specsList: [
+                { label: 'Profile', value: 'Inverted-V Mitered Ridge with Hemmed Outer Lips' },
+                { label: 'Wing Width', value: '340 mm per slope (680 mm girth)' },
+                { label: 'Run Length', value: fmtLen3D(zLen) },
+                { label: 'Material', value: '0.50 mm Color-Coated Galvalume Steel (RAL 7035 Backer)' },
+                { label: 'Fastening', value: 'Crest-Mounted Self-Drilling Screws with EPDM Washers' },
+              ],
+            });
+          }}
+        />
+      );
+    };
 
     if (specs.roofType === 'Multi-Sloped Hut') {
       const h_steep = (w / 4) * (specs.roofSlope * 1.5 / 100);
       const h_shallow = (w / 4) * (specs.roofSlope * 0.5 / 100);
+      const a_steep = Math.atan(h_steep / (w / 4));
       const a_shallow = Math.atan(h_shallow / (w / 4));
       const offsetSteep = modelPurlinYOffset + 0.075;
       const offsetShallow = modelPurlinYOffset + 0.075;
-      
-      ancillaryElements.push(renderInvertedVRidge("ridge_cap_1", 0, h + h_steep + h_shallow, l + 0.1, a_shallow, offsetShallow));
-      ancillaryElements.push(renderInvertedVRidge("ridge_cap_2", -w / 4, h + h_steep, l + 0.1, a_shallow, offsetSteep));
-      ancillaryElements.push(renderInvertedVRidge("ridge_cap_3", w / 4, h + h_steep, l + 0.1, -a_shallow, offsetSteep));
+
+      ancillaryElements.push(renderInvertedVRidge("ridge_cap_1", 0, h + h_steep + h_shallow, ridgeZLen, a_shallow, -a_shallow, offsetShallow));
+      ancillaryElements.push(renderInvertedVRidge("ridge_cap_2", -w / 4, h + h_steep, ridgeZLen, a_steep, a_shallow, offsetSteep));
+      ancillaryElements.push(renderInvertedVRidge("ridge_cap_3", w / 4, h + h_steep, ridgeZLen, -a_shallow, -a_steep, offsetSteep));
     } else if (specs.roofType === 'Curved') {
       const roofH = (w / 2) * (specs.roofSlope / 100) * 1.5;
       const basePurlinTopOffset = modelPurlinYOffset + 0.075;
-      ancillaryElements.push(renderInvertedVRidge("ridge_cap", 0, h + roofH, l + 0.1, 0.1, basePurlinTopOffset));
+      const curvedRidgeAngle = Math.atan((4 * roofH / Math.max(w, 1)) * (0.35 / Math.max(w, 1)));
+      // Rest curved ridge cap flush on top of corrugated curved roof crests (+peakHeight handled inside renderInvertedVRidge)
+      ancillaryElements.push(renderInvertedVRidge("ridge_cap", 0, h + roofH, ridgeZLen, curvedRidgeAngle, -curvedRidgeAngle, basePurlinTopOffset));
     } else {
       const roofH = (w / 2) * (specs.roofSlope / 100);
       const angle = Math.atan(roofH / (w / 2));
       const panelYOffset = modelPurlinYOffset + 0.075;
-      ancillaryElements.push(renderInvertedVRidge("ridge_cap", 0, h + roofH, l + 0.1, angle, panelYOffset));
+      ancillaryElements.push(renderInvertedVRidge("ridge_cap", 0, h + roofH, ridgeZLen, angle, -angle, panelYOffset));
     }
   }
 
   if (specs.hasRoof !== false && specs.hasGables !== false) {
     const gw = 0.25;
-    const gt = 0.015;
-    const gableOutZ = 0.016; // Clears wall corner trim (o = 0.015) by 1mm to prevent Z-fighting
-    const roofPeakH = specs.roofProfile === '6v Profile' ? 0.036 : (specs.roofProfile === '7v Profile' ? 0.030 : 0.020);
+    const gt = gableThickShared;
+    const gableOutZ = gableOutZShared; // Clears wall corrugated crests & corner flashing cleanly
+    const roofPeakH = specs.roofProfile === 'Standard' ? 0.020 : 0.031;
     
+    const handleGableSelect = (e: any, key: string, runLen: number) => {
+      e.stopPropagation();
+      onSelectProduct?.({
+        id: key,
+        title: 'Gable / Rake Flashing',
+        category: 'Accessory',
+        subtitle: 'Roof Edge Weather Seal Trim',
+        specColorKey: 'gableColor',
+        defaultColor: '#0089b6',
+        specsList: [
+          { label: 'Profile', value: 'L-Section Gable / Rake Edge Flashing' },
+          { label: 'Leg Dimensions', value: '250 mm × 250 mm' },
+          { label: 'Segment Length', value: fmtLen3D(runLen) },
+          { label: 'Material', value: '0.50 mm Color-Coated Galvalume Steel' },
+        ],
+      });
+    };
+
     const renderGable = (key: string, zPos: number, cx: number, cy: number, length: number, angle: number, isFront: boolean) => {
       const hzCenter = isFront ? (gw / 2 - gableOutZ - gt) : (-gw / 2 + gableOutZ + gt);
       const vzCenter = isFront ? (-gableOutZ - gt / 2) : (gableOutZ + gt / 2);
+      const gCol = specs.gableColor || '#0089b6';
+      // Roof return flange underside (-Y=3) & downward fascia wall-facing back (+Z=4 front / -Z=5 back) get RAL 7035 backer coat
+      const roofFlangeMats = resources.getAccessoryBoxMaterials(gCol, [3], 0.65, 0.25);
+      const fasciaSkirtMats = resources.getAccessoryBoxMaterials(gCol, [isFront ? 4 : 5], 0.65, 0.25);
+
+      const showScrews = specs.hasSDScrews !== false;
+      const topFlangeScrewPts: [number, number, number][] = [];
+      const fasciaScrewPts: [number, number, number][] = [];
+      if (showScrews && length > 0.35) {
+        const margin = Math.min(0.22, length * 0.15);
+        const span = Math.max(0.01, length - 2 * margin);
+        const count = Math.max(2, Math.round(span / 0.95) + 1);
+        const outFaceZ = isFront ? (-gableOutZ - gt + 0.0005) : (gableOutZ + gt - 0.0005);
+        for (let sIdx = 0; sIdx < count; sIdx++) {
+          const sx = -length / 2 + margin + (count > 1 ? (sIdx / (count - 1)) * span : span / 2);
+          topFlangeScrewPts.push([sx, roofPeakH + gt - 0.0005, hzCenter]);
+          fasciaScrewPts.push([sx, roofPeakH + gt - gw * 0.52, outFaceZ]);
+        }
+      }
+      const gableScrewMats = showScrews ? sdResources.getScrewMats(gCol) : null;
 
       return (
-        <group key={key} position={[cx, cy, zPos]} rotation={[0, 0, angle]}>
-          <mesh receiveShadow position={[0, roofPeakH + gt / 2, hzCenter]}>
+        <group key={key} position={[cx, cy, zPos]} rotation={[0, 0, angle]} onClick={(e) => handleGableSelect(e, key, length)}>
+          <mesh receiveShadow position={[0, roofPeakH + gt / 2, hzCenter]} material={roofFlangeMats} dispose={null}>
             <boxGeometry args={[length, gt, gw]} />
-            <meshStandardMaterial color={specs.gableColor || '#0089b6'} roughness={0.7} />
           </mesh>
-          <mesh receiveShadow position={[0, roofPeakH + gt - gw / 2, vzCenter]}>
+          <mesh receiveShadow position={[0, roofPeakH + gt - gw / 2, vzCenter]} material={fasciaSkirtMats} dispose={null}>
             <boxGeometry args={[length, gw, gt]} />
-            <meshStandardMaterial color={specs.gableColor || '#0089b6'} roughness={0.7} />
           </mesh>
+          {showScrews && gableScrewMats && topFlangeScrewPts.length > 0 && (
+            <>
+              <SDScrewInstances
+                positions={topFlangeScrewPts}
+                geometry={sdResources.geoY}
+                material={gableScrewMats}
+              />
+              <SDScrewInstances
+                positions={fasciaScrewPts}
+                geometry={isFront ? sdResources.geoFront : sdResources.geoBack}
+                material={gableScrewMats}
+              />
+            </>
+          )}
         </group>
       );
     };
@@ -3802,19 +7279,46 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       const hxCenter = isRight ? (uEdge - gw / 2) : (-uEdge + gw / 2);
       const vxCenter = isRight ? gt / 2 : -gt / 2;
       const vTopY = topOffset / Math.cos(slopeAngle);
+      const gCol = specs.gableColor || '#0089b6';
+      const roofFlangeMats = resources.getAccessoryBoxMaterials(gCol, [3], 0.65, 0.25);
+      const fasciaSkirtMats = resources.getAccessoryBoxMaterials(gCol, [isRight ? 1 : 0], 0.65, 0.25);
+
+      const showScrews = specs.hasSDScrews !== false;
+      const topScrewPts: [number, number, number][] = [];
+      const fasciaScrewPts: [number, number, number][] = [];
+      if (showScrews && length > 0.35) {
+        const margin = Math.min(0.25, length * 0.12);
+        const span = Math.max(0.01, length - 2 * margin);
+        const count = Math.max(2, Math.round(span / 0.85) + 1);
+        const outFaceX = isRight ? (gt - 0.0005) : (-gt + 0.0005);
+        for (let sIdx = 0; sIdx < count; sIdx++) {
+          const sz = -length / 2 + margin + (count > 1 ? (sIdx / (count - 1)) * span : span / 2);
+          topScrewPts.push([hxCenter, roofPeakH + gt - 0.0005, sz]);
+          fasciaScrewPts.push([outFaceX, vTopY - gw * 0.52, sz]);
+        }
+      }
+      const gableScrewMats = showScrews ? sdResources.getScrewMats(gCol) : null;
 
       return (
-        <group key={key} position={[cx, cy, l / 2]}>
+        <group key={key} position={[cx, cy, l / 2]} onClick={(e) => handleGableSelect(e, key, length)}>
           <group rotation={[0, 0, slopeAngle]}>
-            <mesh receiveShadow position={[hxCenter, roofPeakH + gt / 2, 0]}>
+            <mesh receiveShadow position={[hxCenter, roofPeakH + gt / 2, 0]} material={roofFlangeMats} dispose={null}>
               <boxGeometry args={[gw, gt, length]} />
-              <meshStandardMaterial color={specs.gableColor || '#0089b6'} roughness={0.7} />
             </mesh>
+            {showScrews && gableScrewMats && topScrewPts.length > 0 && (
+              <SDScrewInstances positions={topScrewPts} geometry={sdResources.geoY} material={gableScrewMats} />
+            )}
           </group>
-          <mesh receiveShadow position={[vxCenter, vTopY - gw / 2, 0]}>
+          <mesh receiveShadow position={[vxCenter, vTopY - gw / 2, 0]} material={fasciaSkirtMats} dispose={null}>
             <boxGeometry args={[gt, gw, length]} />
-            <meshStandardMaterial color={specs.gableColor || '#0089b6'} roughness={0.7} />
           </mesh>
+          {showScrews && gableScrewMats && fasciaScrewPts.length > 0 && (
+            <SDScrewInstances
+              positions={fasciaScrewPts}
+              geometry={isRight ? sdResources.geoRight : sdResources.geoLeft}
+              material={gableScrewMats}
+            />
+          )}
         </group>
       );
     };
@@ -3873,6 +7377,7 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     } else if (specs.roofType === 'Curved') {
       const roofH = (w / 2) * (specs.roofSlope / 100) * 1.5;
       const basePurlinTopOffset = modelPurlinYOffset + 0.075;
+      const curvedTopClearance = roofPeakH + 0.016;
       const tLeft = -modelEaveOverhang / w;
       const yArcLeft = h + 4 * roofH * (tLeft - tLeft * tLeft);
       const slopeLeft = (4 * roofH / w) * (1 - 2 * tLeft);
@@ -3890,24 +7395,152 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       const yPeakInner = h + roofH + basePurlinTopOffset;
       const yCtrlInner = 2 * yPeakInner - 0.5 * (yEaveLeft + yEaveRight);
 
-      const curveShape = new THREE.Shape();
-      curveShape.moveTo(xEaveLeft, yEaveLeft);
-      curveShape.quadraticCurveTo(0, yCtrlInner, xEaveRight, yEaveRight);
-      curveShape.lineTo(xEaveRight - 0.04 * Math.sin(thetaRight), yEaveRight + 0.04 * Math.cos(thetaRight));
-      curveShape.quadraticCurveTo(0, yCtrlInner + 0.08, xEaveLeft - 0.04 * Math.sin(thetaLeft), yEaveLeft + 0.04 * Math.cos(thetaLeft));
-      curveShape.closePath();
-      
+      // Build true curved L-section barge / corner flashing matching renderGable (gw = 250mm fascia skirt + 250mm roof return)
+      // Sample the exact same quadratic arch used by CurvedRoofSubSheetMesh so there is zero shift or gap above endwalls.
+      const cI0 = { x: xEaveLeft, y: yEaveLeft };
+      const cI1 = { x: 0, y: yCtrlInner };
+      const cI2 = { x: xEaveRight, y: yEaveRight };
+      const evalGableArch = (t: number) => {
+        const inv = 1 - t;
+        const x = inv * inv * cI0.x + 2 * inv * t * cI1.x + t * t * cI2.x;
+        const y = inv * inv * cI0.y + 2 * inv * t * cI1.y + t * t * cI2.y;
+        const dx = 2 * inv * (cI1.x - cI0.x) + 2 * t * (cI2.x - cI1.x);
+        const dy = 2 * inv * (cI1.y - cI0.y) + 2 * t * (cI2.y - cI1.y);
+        const len = Math.hypot(dx, dy) || 1;
+        return { x, y, nx: -dy / len, ny: dx / len };
+      };
+
+      const archSteps = 28;
+      const archPts = Array.from({ length: archSteps + 1 }, (_, k) => evalGableArch(k / archSteps));
+      let curvedGableRunLen = 0;
+      for (let k = 1; k < archPts.length; k++) {
+        curvedGableRunLen += Math.hypot(archPts[k].x - archPts[k - 1].x, archPts[k].y - archPts[k - 1].y);
+      }
+
+      // 1. Vertical downward fascia skirt (drops gw below top crest to seal completely over curved endwall cladding)
+      const skirtDrop = Math.max(0.22, gw - (roofPeakH + gt));
+      const fasciaShape = new THREE.Shape();
+      fasciaShape.moveTo(archPts[0].x, archPts[0].y - skirtDrop);
+      for (let k = 1; k < archPts.length; k++) {
+        fasciaShape.lineTo(archPts[k].x, archPts[k].y - skirtDrop);
+      }
+      for (let k = archPts.length - 1; k >= 0; k--) {
+        fasciaShape.lineTo(
+          archPts[k].x + (roofPeakH + gt) * archPts[k].nx,
+          archPts[k].y + (roofPeakH + gt) * archPts[k].ny
+        );
+      }
+      fasciaShape.closePath();
+
+      // 2. Curved top roof return flange (wraps gw = 250mm inward flush over the curved corrugated roof sheet crests)
+      const topFlangeShape = new THREE.Shape();
+      topFlangeShape.moveTo(
+        archPts[0].x + roofPeakH * archPts[0].nx,
+        archPts[0].y + roofPeakH * archPts[0].ny
+      );
+      for (let k = 1; k < archPts.length; k++) {
+        topFlangeShape.lineTo(
+          archPts[k].x + roofPeakH * archPts[k].nx,
+          archPts[k].y + roofPeakH * archPts[k].ny
+        );
+      }
+      for (let k = archPts.length - 1; k >= 0; k--) {
+        topFlangeShape.lineTo(
+          archPts[k].x + (roofPeakH + gt) * archPts[k].nx,
+          archPts[k].y + (roofPeakH + gt) * archPts[k].ny
+        );
+      }
+      topFlangeShape.closePath();
+
+      const curvedGableColor = specs.gableColor || '#0089b6';
+      const showCurvedGableScrews = specs.hasSDScrews !== false;
+      const curvedScrewCount = Math.max(4, Math.round(curvedGableRunLen / 0.95) + 1);
+      const frontTopPts: [number, number, number][] = [];
+      const frontTopRots: [number, number, number][] = [];
+      const frontFasciaPts: [number, number, number][] = [];
+      const backTopPts: [number, number, number][] = [];
+      const backTopRots: [number, number, number][] = [];
+      const backFasciaPts: [number, number, number][] = [];
+      if (showCurvedGableScrews) {
+        const zFrontFlange = -gableOutZ - gt + gw / 2;
+        const zBackFlange = l + gableOutZ + gt - gw / 2;
+        const zFrontFace = -gableOutZ - gt + 0.0005;
+        const zBackFace = l + gableOutZ + gt - 0.0005;
+        for (let k = 0; k < curvedScrewCount; k++) {
+          const t = 0.03 + (k / Math.max(1, curvedScrewCount - 1)) * 0.94;
+          const pt = evalGableArch(t);
+          const rotZ = Math.atan2(-pt.nx, pt.ny);
+          const tx = pt.x + (roofPeakH + gt - 0.0005) * pt.nx;
+          const ty = pt.y + (roofPeakH + gt - 0.0005) * pt.ny;
+          const fx = pt.x + (roofPeakH + gt - gw * 0.52) * pt.nx;
+          const fy = pt.y + (roofPeakH + gt - gw * 0.52) * pt.ny;
+          frontTopPts.push([tx, ty, zFrontFlange]);
+          frontTopRots.push([0, 0, rotZ]);
+          frontFasciaPts.push([fx, fy, zFrontFace]);
+          backTopPts.push([tx, ty, zBackFlange]);
+          backTopRots.push([0, 0, rotZ]);
+          backFasciaPts.push([fx, fy, zBackFace]);
+        }
+      }
+      const curvedGableScrewMats = showCurvedGableScrews ? sdResources.getScrewMats(curvedGableColor) : null;
+
       ancillaryElements.push(
-        <mesh receiveShadow key="gable_front_curved" position={[0, 0, -gableOutZ - gt]}>
-          <extrudeGeometry args={[curveShape, { depth: gt, bevelEnabled: false }]} />
-          <meshStandardMaterial color={specs.gableColor || '#0089b6'} roughness={0.7} />
-        </mesh>
+        <group
+          key="gable_front_curved"
+          onClick={(e) => handleGableSelect(e, 'gable_front_curved', curvedGableRunLen)}
+        >
+          <DualFinishExtrudeMesh
+            shape={fasciaShape}
+            depth={gt}
+            colorHex={curvedGableColor}
+            axis="z"
+            interiorSign={1}
+            position={[0, 0, -gableOutZ - gt]}
+          />
+          <DualFinishExtrudeMesh
+            shape={topFlangeShape}
+            depth={gw}
+            colorHex={curvedGableColor}
+            axis="y"
+            interiorSign={-1}
+            position={[0, 0, -gableOutZ - gt]}
+          />
+          {showCurvedGableScrews && curvedGableScrewMats && (
+            <>
+              <SDScrewInstances positions={frontTopPts} rotations={frontTopRots} geometry={sdResources.geoY} material={curvedGableScrewMats} />
+              <SDScrewInstances positions={frontFasciaPts} geometry={sdResources.geoFront} material={curvedGableScrewMats} />
+            </>
+          )}
+        </group>
       );
       ancillaryElements.push(
-        <mesh receiveShadow key="gable_back_curved" position={[0, 0, l + gableOutZ]}>
-          <extrudeGeometry args={[curveShape, { depth: gt, bevelEnabled: false }]} />
-          <meshStandardMaterial color={specs.gableColor || '#0089b6'} roughness={0.7} />
-        </mesh>
+        <group
+          key="gable_back_curved"
+          onClick={(e) => handleGableSelect(e, 'gable_back_curved', curvedGableRunLen)}
+        >
+          <DualFinishExtrudeMesh
+            shape={fasciaShape}
+            depth={gt}
+            colorHex={curvedGableColor}
+            axis="z"
+            interiorSign={-1}
+            position={[0, 0, l + gableOutZ]}
+          />
+          <DualFinishExtrudeMesh
+            shape={topFlangeShape}
+            depth={gw}
+            colorHex={curvedGableColor}
+            axis="y"
+            interiorSign={-1}
+            position={[0, 0, l + gableOutZ + gt - gw]}
+          />
+          {showCurvedGableScrews && curvedGableScrewMats && (
+            <>
+              <SDScrewInstances positions={backTopPts} rotations={backTopRots} geometry={sdResources.geoY} material={curvedGableScrewMats} />
+              <SDScrewInstances positions={backFasciaPts} geometry={sdResources.geoBack} material={curvedGableScrewMats} />
+            </>
+          )}
+        </group>
       );
     } else {
       const roofH = (w / 2) * (specs.roofSlope / 100);
@@ -3929,23 +7562,97 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       const cw = 0.20;
       const ct = 0.01;
       const cColor = specs.cornerFlashingColor || '#0089b6';
-      const o = 0.015;
+      // Sit cleanly outside corrugated wall sheet crests (wallOuterOffset) while staying behind gutter back wall & gable trim
+      const o = wallOuterOffset + 0.004;
 
-      const renderCorner = (key: string, xCorner: number, zCorner: number, hVal: number, xDir: number, zDir: number) => (
-        <group key={key}>
-          <mesh receiveShadow position={[xCorner + xDir * (cw / 2), hVal / 2, zCorner + zDir * (ct / 2)]}>
-            <boxGeometry args={[cw, hVal, ct]} />
-            <meshStandardMaterial color={cColor} roughness={0.7} />
-          </mesh>
-          <mesh receiveShadow position={[xCorner + xDir * (ct / 2), hVal / 2, zCorner + zDir * (cw / 2)]}>
-            <boxGeometry args={[ct, hVal, cw]} />
-            <meshStandardMaterial color={cColor} roughness={0.7} />
-          </mesh>
-        </group>
-      );
+      const cornerGirtStep = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
+      const renderCorner = (key: string, xCorner: number, zCorner: number, hVal: number, xDir: number, zDir: number) => {
+        // Wall-facing back faces of each 90° corner wing receive RAL 7035 Light Grey backer coat
+        const xWingMats = resources.getAccessoryBoxMaterials(cColor, [zDir > 0 ? 4 : 5], 0.65, 0.25);
+        const zWingMats = resources.getAccessoryBoxMaterials(cColor, [xDir > 0 ? 0 : 1], 0.65, 0.25);
+        const showScrews = specs.hasSDScrews !== false;
+        const xWingPts: [number, number, number][] = [];
+        const zWingPts: [number, number, number][] = [];
+        if (showScrews && hVal > 0.45) {
+          const maxY = hVal - 0.28;
+          const ys: number[] = [0.14];
+          for (let py = cornerGirtStep; py <= maxY; py += cornerGirtStep) {
+            ys.push(py);
+          }
+          if (ys[ys.length - 1] < maxY - 0.45) ys.push(maxY);
+          const xWingX = xCorner + xDir * (cw * 0.55);
+          const xWingZ = zCorner + (zDir > 0 ? 0.0005 : -0.0005);
+          const zWingX = xCorner + (xDir > 0 ? 0.0005 : -0.0005);
+          const zWingZ = zCorner + zDir * (cw * 0.55);
+          ys.forEach((py) => {
+            xWingPts.push([xWingX, py, xWingZ]);
+            zWingPts.push([zWingX, py, zWingZ]);
+          });
+        }
+        const cornerScrewMats = showScrews ? sdResources.getScrewMats(cColor) : null;
 
-      const hL = getWallTopY(-w / 2);
-      const hR = getWallTopY(w / 2);
+        return (
+          <group
+            key={key}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectProduct?.({
+                id: key,
+                title: 'Corner Wall Flashing',
+                category: 'Accessory',
+                subtitle: 'Exterior 90° Wall Corner Seal',
+                specColorKey: 'cornerFlashingColor',
+                defaultColor: '#0089b6',
+                specsList: [
+                  { label: 'Profile', value: '90° L-Angle Exterior Corner Trim' },
+                  { label: 'Wing Width', value: '200 mm × 200 mm' },
+                  { label: 'Height', value: fmtLen3D(hVal) },
+                  { label: 'Material', value: '0.50 mm Color-Coated Galvalume Steel (RAL 7035 Backer)' },
+                ],
+              });
+            }}
+          >
+            <mesh
+              receiveShadow
+              position={[xCorner + xDir * (cw / 2), hVal / 2, zCorner + zDir * (ct / 2)]}
+              material={xWingMats}
+              dispose={null}
+            >
+              <boxGeometry args={[cw, hVal, ct]} />
+            </mesh>
+            <mesh
+              receiveShadow
+              position={[xCorner + xDir * (ct / 2), hVal / 2, zCorner + zDir * (cw / 2)]}
+              material={zWingMats}
+              dispose={null}
+            >
+              <boxGeometry args={[ct, hVal, cw]} />
+            </mesh>
+            {showScrews && cornerScrewMats && xWingPts.length > 0 && (
+              <>
+                <SDScrewInstances
+                  positions={xWingPts}
+                  geometry={zDir > 0 ? sdResources.geoFront : sdResources.geoBack}
+                  material={cornerScrewMats}
+                />
+                <SDScrewInstances
+                  positions={zWingPts}
+                  geometry={xDir > 0 ? sdResources.geoLeft : sdResources.geoRight}
+                  material={cornerScrewMats}
+                />
+              </>
+            )}
+          </group>
+        );
+      };
+
+      const gutterTopLimit = gutterY + gutterH / 2 - 0.015;
+      const hL = specs.hasGutters !== false
+        ? Math.min(getWallTopY(-w / 2), gutterTopLimit)
+        : getWallTopY(-w / 2);
+      const hR = (specs.hasGutters !== false && specs.roofType !== 'Single Slope')
+        ? Math.min(getWallTopY(w / 2), gutterTopLimit)
+        : getWallTopY(w / 2);
 
       ancillaryElements.push(renderCorner('wall_corner_lf', -w / 2 - o, -o, hL, 1, 1));
       ancillaryElements.push(renderCorner('wall_corner_rf', w / 2 + o, -o, hR, -1, 1));
@@ -3955,75 +7662,250 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
   }
 
   if (specs.hasRoof !== false && specs.hasDownPipes !== false) {
-    const pipePoints = [
-      [gutterR_X, gutterY - 0.175, 0.2], // front right
-      [gutterR_X, gutterY - 0.175, l - 0.2], // back right
-      [gutterL_X, gutterY - 0.175, 0.2], // front left
-      [gutterL_X, gutterY - 0.175, l - 0.2], // back left
+    // Box-profile (100x120mm) rainwater downpipes installed at 6m intervals along active gutter sides,
+    // using the exact same conflict-free Z positions punched into the gutters (clearing shutters, windows & louvers)
+    const downPipeTopY = gutterY - gutterH / 2;
+    const dpColor = specs.downPipeColor || '#0089b6';
+    const pipeDepth = 0.10; // 100mm outward depth
+    const pipeWidth = 0.12; // 120mm width along wall length
+    const activeSides: Array<{ side: 'Left' | 'Right'; sign: -1 | 1; gutterX: number }> = [
+      { side: 'Left', sign: -1, gutterX: gutterL_X },
     ];
-    pipePoints.forEach((pos, idx) => {
-      let px = pos[0];
-      
-      // If single slope, only render downpipes on the left (lower) side
-      if (specs.roofType === 'Single Slope' && px > 0) return;
+    if (specs.roofType !== 'Single Slope') {
+      activeSides.push({ side: 'Right', sign: 1, gutterX: gutterR_X });
+    }
 
-      let ph = pos[1]; // Ends exactly at the bottom of the gutter
-      let py = ph / 2;
-      
-      ancillaryElements.push(
-        <group key={`downpipe_group_${idx}`}>
-          <mesh receiveShadow position={[px, py, pos[2]]}>
-            <cylinderGeometry args={[0.08, 0.08, ph, 8]} />
-            <meshStandardMaterial color={specs.downPipeColor || '#0089b6'} roughness={0.7} />
-          </mesh>
-          {(weatherType === 'rain' || weatherType === 'storm') && (
-            <group>
-              {/* Vertical running water stream on downpipe exterior */}
-              <mesh position={[px, py, pos[2] + 0.09]}>
-                <boxGeometry args={[0.04, ph, 0.01]} />
-                <meshStandardMaterial color="#38bdf8" roughness={0.1} transparent opacity={0.6} />
+    let dpCounter = 0;
+    activeSides.forEach(({ side, sign, gutterX }) => {
+      const wallPipeX = sign * (w / 2 + wallOuterOffset + pipeDepth / 2 + 0.018);
+      const sideZList = downpipeZBySide[side];
+
+      const shaftBottomY = 0.20;
+      const shaftTopY = Math.max(shaftBottomY + 0.2, downPipeTopY - 0.22);
+      const shaftH = shaftTopY - shaftBottomY;
+      const swanDx = wallPipeX - gutterX;
+      const swanDy = 0.18;
+      const swanLen = Math.hypot(swanDx, swanDy);
+      const swanRotZ = Math.atan2(swanDx, swanDy);
+      const clampYs: number[] = [];
+      for (let cy = shaftBottomY + 0.9; cy < shaftTopY - 0.4; cy += 2.0) {
+        clampYs.push(cy);
+      }
+
+      sideZList.forEach((pz) => {
+        dpCounter += 1;
+        const unitNum = dpCounter;
+        ancillaryElements.push(
+          <group
+            key={`downpipe_box_${side}_${unitNum}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectProduct?.({
+                id: `downpipe_${side}_${unitNum}`,
+                title: 'Box-Profile Rainwater Down Pipe',
+                category: 'Accessory',
+                subtitle: `${side} Eave Box Downspout #${unitNum}`,
+                specColorKey: 'downPipeColor',
+                defaultColor: '#0089b6',
+                specsList: [
+                  { label: 'Section Profile', value: '100 × 120 mm Box-Profile Downspout' },
+                  { label: 'Spacing', value: '6.0 m Center-to-Center Intervals' },
+                  { label: 'Drop Height', value: fmtLen3D(downPipeTopY) },
+                  { label: 'Material', value: '0.50 mm Color-Coated GI Box Downpipe + Clamps & Shoe' },
+                ],
+              });
+            }}
+          >
+            {/* Gutter Dropper Outlet Collar */}
+            <mesh receiveShadow castShadow position={[gutterX, downPipeTopY - 0.05, pz]}>
+              <boxGeometry args={[pipeDepth + 0.02, 0.10, pipeWidth + 0.02]} />
+              <meshStandardMaterial color={dpColor} roughness={0.45} metalness={0.45} />
+            </mesh>
+            {/* Swan-Neck Offset Elbow bridging from Gutter Bottom onto Side Wall */}
+            <mesh
+              receiveShadow
+              castShadow
+              position={[(gutterX + wallPipeX) / 2, downPipeTopY - 0.17, pz]}
+              rotation={[0, 0, swanRotZ]}
+            >
+              <boxGeometry args={[pipeDepth, swanLen + 0.04, pipeWidth]} />
+              <meshStandardMaterial color={dpColor} roughness={0.45} metalness={0.45} />
+            </mesh>
+            {/* Main Vertical Box-Profile Downpipe Shaft */}
+            <mesh receiveShadow castShadow position={[wallPipeX, shaftBottomY + shaftH / 2, pz]}>
+              <boxGeometry args={[pipeDepth, shaftH, pipeWidth]} />
+              <meshStandardMaterial color={dpColor} roughness={0.45} metalness={0.45} />
+            </mesh>
+            {/* Galvanized Steel Wall-Mount Clamp Straps */}
+            {clampYs.map((cy, cIdx) => (
+              <mesh key={`dp_clamp_${cIdx}`} position={[wallPipeX - sign * 0.008, cy, pz]} castShadow>
+                <boxGeometry args={[pipeDepth + 0.028, 0.035, pipeWidth + 0.028]} />
+                <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
               </mesh>
-              {/* Splashing water at the base of the pipe discharge */}
-              <mesh position={[px, 0.02, pos[2]]}>
-                <cylinderGeometry args={[0.15, 0.22, 0.04, 12]} />
-                <meshStandardMaterial color="#7dd3fc" roughness={0.05} transparent opacity={0.8} />
-              </mesh>
-            </group>
-          )}
-        </group>
-      );
+            ))}
+            {/* Bottom 45° Hollow Kick-Out Discharge Shoe with Unobstructed Open Aperture */}
+            {(() => {
+              const shoeLen = 0.22;
+              const wallT = 0.007;
+              return (
+                <group
+                  position={[wallPipeX + sign * 0.065, 0.13, pz]}
+                  rotation={[0, 0, sign * (Math.PI / 4)]}
+                >
+                  {/* 4 thin walls forming a true open rectangular spout (RAL 7035 interior chute surfaces) */}
+                  <mesh
+                    receiveShadow
+                    castShadow
+                    position={[0, 0, (pipeWidth - wallT) / 2]}
+                    material={resources.getAccessoryBoxMaterials(dpColor, [5], 0.45, 0.45)}
+                    dispose={null}
+                  >
+                    <boxGeometry args={[pipeDepth, shoeLen, wallT]} />
+                  </mesh>
+                  <mesh
+                    receiveShadow
+                    castShadow
+                    position={[0, 0, -(pipeWidth - wallT) / 2]}
+                    material={resources.getAccessoryBoxMaterials(dpColor, [4], 0.45, 0.45)}
+                    dispose={null}
+                  >
+                    <boxGeometry args={[pipeDepth, shoeLen, wallT]} />
+                  </mesh>
+                  <mesh
+                    receiveShadow
+                    castShadow
+                    position={[(pipeDepth - wallT) / 2, 0, 0]}
+                    material={resources.getAccessoryBoxMaterials(dpColor, [1], 0.45, 0.45)}
+                    dispose={null}
+                  >
+                    <boxGeometry args={[wallT, shoeLen, pipeWidth - 2 * wallT]} />
+                  </mesh>
+                  <mesh
+                    receiveShadow
+                    castShadow
+                    position={[-(pipeDepth - wallT) / 2, 0, 0]}
+                    material={resources.getAccessoryBoxMaterials(dpColor, [0], 0.45, 0.45)}
+                    dispose={null}
+                  >
+                    <boxGeometry args={[wallT, shoeLen, pipeWidth - 2 * wallT]} />
+                  </mesh>
+                  {/* Recessed dark interior throat deep inside the chute to show hollow open discharge mouth */}
+                  <mesh position={[0, 0.055, 0]}>
+                    <boxGeometry args={[pipeDepth - 2 * wallT - 0.002, 0.02, pipeWidth - 2 * wallT - 0.002]} />
+                    <meshStandardMaterial color="#020617" roughness={0.95} metalness={0.05} />
+                  </mesh>
+                </group>
+              );
+            })()}
+            {/* Animated rain discharge jet & splashes handled continuously by WeatherEffects */}
+          </group>
+        );
+      });
     });
   }
 
 
 
     if (specs.hasEndFlashing !== false && specs.hasWalls !== false) {
-    // Render horizontal bottom flashing / trim along the base to support cladding
+    // Render horizontal bottom flashing / trim along the base to support cladding,
+    // cleanly cut out across the rolling shutter doorway and vertical guide channels.
     const eflColor = specs.endFlashingColor || '#0089b6';
-    ancillaryElements.push(
-      <mesh receiveShadow key="bottom_trim_front" position={[0, 0.05, -0.05]}>
-        <boxGeometry args={[w + 0.2, 0.1, 0.15]} />
-        <meshStandardMaterial color={eflColor} roughness={0.7} />
-      </mesh>
-    );
-    ancillaryElements.push(
-      <mesh receiveShadow key="bottom_trim_back" position={[0, 0.05, l + 0.05]}>
-        <boxGeometry args={[w + 0.2, 0.1, 0.15]} />
-        <meshStandardMaterial color={eflColor} roughness={0.7} />
-      </mesh>
-    );
-    ancillaryElements.push(
-      <mesh receiveShadow key="bottom_trim_left" position={[-w/2 - 0.05, 0.05, l/2]}>
-        <boxGeometry args={[0.15, 0.1, l + 0.2]} />
-        <meshStandardMaterial color={eflColor} roughness={0.7} />
-      </mesh>
-    );
-    ancillaryElements.push(
-      <mesh receiveShadow key="bottom_trim_right" position={[w/2 + 0.05, 0.05, l/2]}>
-        <boxGeometry args={[0.15, 0.1, l + 0.2]} />
-        <meshStandardMaterial color={eflColor} roughness={0.7} />
-      </mesh>
-    );
+    const shutterLayoutBottom = getRollingShutterLayout(specs);
+    const guideClearance = 0.09; // Matches outer edge of rolling shutter side guide C-tracks
+    const handleBottomTrimClick = (e: any, side: string, trimLen: number) => {
+      e.stopPropagation();
+      onSelectProduct?.({
+        id: `bottom_trim_${side}`,
+        title: 'Base Drip Angle / Bottom Trim',
+        category: 'Accessory',
+        subtitle: `${side} Wall Cladding Base Support`,
+        specColorKey: 'endFlashingColor',
+        defaultColor: '#0089b6',
+        specsList: [
+          { label: 'Profile', value: 'L-Section Base Drip Flashing' },
+          { label: 'Run Length', value: fmtLen3D(trimLen) },
+          { label: 'Material', value: '0.50 mm Color-Coated Galvalume Steel' },
+        ],
+      });
+    };
+    const splitTrimSpan = (
+      wall: 'Front' | 'Back' | 'Left' | 'Right',
+      spanMin: number,
+      spanMax: number
+    ): [number, number][] => {
+      if (shutterLayoutBottom && shutterLayoutBottom.wall === wall) {
+        const cutMin = shutterLayoutBottom.gateStart - guideClearance;
+        const cutMax = shutterLayoutBottom.gateEnd + guideClearance;
+        const segs: [number, number][] = [];
+        if (cutMin > spanMin + 0.01) segs.push([spanMin, Math.min(spanMax, cutMin)]);
+        if (spanMax > cutMax + 0.01) segs.push([Math.max(spanMin, cutMax), spanMax]);
+        return segs;
+      }
+      return [[spanMin, spanMax]];
+    };
+
+    const pushWallBottomTrim = (
+      wall: 'Front' | 'Back' | 'Left' | 'Right',
+      isXSpan: boolean,
+      spanMin: number,
+      spanMax: number,
+      fixedCoord: number,
+      nomWallLen: number
+    ) => {
+      const segs = splitTrimSpan(wall, spanMin, spanMax);
+      const totalRun =
+        shutterLayoutBottom && shutterLayoutBottom.wall === wall
+          ? Math.max(0, nomWallLen - shutterLayoutBottom.gateWidth)
+          : nomWallLen;
+      const backFaceIdx = wall === 'Front' ? 4 : wall === 'Back' ? 5 : wall === 'Left' ? 0 : 1;
+      const trimMats = resources.getAccessoryBoxMaterials(eflColor, [backFaceIdx, 3], 0.65, 0.25);
+      const showTrimScrews = specs.hasSDScrews !== false;
+      const trimScrewGeo =
+        wall === 'Front' ? sdResources.geoFront
+        : wall === 'Back' ? sdResources.geoBack
+        : wall === 'Left' ? sdResources.geoLeft
+        : sdResources.geoRight;
+      const trimScrewMats = showTrimScrews ? sdResources.getScrewMats(eflColor) : null;
+      const trimOutSign = wall === 'Front' || wall === 'Left' ? -1 : 1;
+      const trimOutCoord = fixedCoord + trimOutSign * (0.075 - 0.0005);
+
+      segs.forEach(([s0, s1], idx) => {
+        const segLen = s1 - s0;
+        if (segLen <= 0.01) return;
+        const mid = (s0 + s1) / 2;
+        const screwPts: [number, number, number][] = [];
+        if (showTrimScrews && segLen > 0.45) {
+          const margin = 0.28;
+          const span = Math.max(0.01, segLen - 2 * margin);
+          const count = Math.max(2, Math.round(span / 1.05) + 1);
+          for (let k = 0; k < count; k++) {
+            const sc = s0 + margin + (count > 1 ? (k / (count - 1)) * span : span / 2);
+            screwPts.push(isXSpan ? [sc, 0.05, trimOutCoord] : [trimOutCoord, 0.05, sc]);
+          }
+        }
+        ancillaryElements.push(
+          <group key={`bottom_trim_${wall.toLowerCase()}_${idx}`}>
+            <mesh
+              receiveShadow
+              position={isXSpan ? [mid, 0.05, fixedCoord] : [fixedCoord, 0.05, mid]}
+              material={trimMats}
+              dispose={null}
+              onClick={(e) => handleBottomTrimClick(e, wall, totalRun)}
+            >
+              <boxGeometry args={isXSpan ? [segLen, 0.1, 0.15] : [0.15, 0.1, segLen]} />
+            </mesh>
+            {showTrimScrews && trimScrewMats && screwPts.length > 0 && (
+              <SDScrewInstances positions={screwPts} geometry={trimScrewGeo} material={trimScrewMats} />
+            )}
+          </group>
+        );
+      });
+    };
+
+    pushWallBottomTrim('Front', true, -w / 2 - 0.1, w / 2 + 0.1, -0.05, w);
+    pushWallBottomTrim('Back', true, -w / 2 - 0.1, w / 2 + 0.1, l + 0.05, w);
+    pushWallBottomTrim('Left', false, -0.1, l + 0.1, -w / 2 - 0.05, l);
+    pushWallBottomTrim('Right', false, -0.1, l + 0.1, w / 2 + 0.05, l);
   }
 
   if (specs.hasRoof !== false && specs.hasTurboVents !== false) {
@@ -4048,7 +7930,18 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         }
       }
 
-      let ventLocations: { cx: number; cy: number; rotZ: number; rotY: number; sheetKey: string; ventSpan: number }[] = [];
+      let ventLocations: {
+        cx: number;
+        cy: number;
+        rotZ: number;
+        rotY: number;
+        sheetKey: string;
+        ventSpan: number;
+        keyPrefix: string;
+        slopeLength?: number;
+        dVent?: number;
+        curvedSegIdx?: number;
+      }[] = [];
 
       if (specs.roofType === 'Single Slope') {
         const totRoofH = w * (specs.roofSlope / 100);
@@ -4059,26 +7952,7 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         const cx_s = -modelHalfOverhang * Math.cos(angle) - panelYOffset * Math.sin(angle);
         const cy_s = h + totRoofH / 2 - modelHalfOverhang * Math.sin(angle) + panelYOffset * Math.cos(angle);
         const { d_vent, ventSpan } = getSlopeVentDistInfo('single', rl);
-        ventLocations = [{ ...calcVentWorldPos(cx_s, cy_s, rl, angle, d_vent), rotY: 0, sheetKey: `single_sheet_${targetSheetIndex}`, ventSpan }];
-      } else if (specs.roofType === 'Multi-Sloped Hut') {
-        const h_steep = (w / 4) * (specs.roofSlope * 1.5 / 100);
-        const a_steep = Math.atan(h_steep / (w / 4));
-        const rl_steep = Math.sqrt(Math.pow(w / 4, 2) + Math.pow(h_steep, 2));
-        const offsetSteep = modelPurlinYOffset + 0.075;
-        const rl = rl_steep + modelEaveOverhang;
-
-        const cx1 = -w * 0.375 - modelHalfOverhang * Math.cos(a_steep) - offsetSteep * Math.sin(a_steep);
-        const cy1 = h + h_steep / 2 - modelHalfOverhang * Math.sin(a_steep) + offsetSteep * Math.cos(a_steep);
-        const cx4 = w * 0.375 + modelHalfOverhang * Math.cos(a_steep) + offsetSteep * Math.sin(a_steep);
-        const cy4 = h + h_steep / 2 - modelHalfOverhang * Math.sin(a_steep) + offsetSteep * Math.cos(a_steep);
-
-        const v1_info = getSlopeVentDistInfo('m1', rl);
-        const v4_info = getSlopeVentDistInfo('m4', rl);
-
-        ventLocations = [
-          { ...calcVentWorldPos(cx1, cy1, rl, a_steep, v1_info.d_vent), rotY: 0, sheetKey: `m1_sheet_${targetSheetIndex}`, ventSpan: v1_info.ventSpan },
-          { ...calcVentWorldPos(cx4, cy4, rl, -a_steep, v4_info.d_vent), rotY: 0, sheetKey: `m4_sheet_${targetSheetIndex}`, ventSpan: v4_info.ventSpan }
-        ];
+        ventLocations = [{ ...calcVentWorldPos(cx_s, cy_s, rl, angle, d_vent), rotY: 0, sheetKey: `single_sheet_${targetSheetIndex}`, ventSpan, keyPrefix: 'single', slopeLength: rl, dVent: d_vent }];
       } else if (specs.roofType === 'Curved') {
         const roofH = (w / 2) * (specs.roofSlope / 100) * 1.5;
         const purlinSpacing = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
@@ -4094,6 +7968,7 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         const actualCurvedSpan = Math.sqrt((pxNext - pxPrev) ** 2 + (yNext - yPrev) ** 2);
         const vx1 = (pxPrev + pxNext) / 2;
         const vxs = w >= 7 ? [vx1, -vx1] : [(i % 2 === 1 ? -1 : 1) * Math.abs(vx1)];
+        const curvedSegmentsCount = Math.max(1, Math.ceil((w * 1.1) / 6));
         ventLocations = vxs.map(vx => {
           const t = vx / w + 0.5;
           const yArc = h + 4 * roofH * (t - t * t);
@@ -4101,7 +7976,8 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
           const theta = Math.atan(slope);
           const cx = vx - panelYOffset * Math.sin(theta);
           const cy = yArc + panelYOffset * Math.cos(theta);
-          return { cx, cy, rotZ: theta, rotY: 0, sheetKey: `curved_sheet_${targetSheetIndex}_seg_0`, ventSpan: actualCurvedSpan };
+          const segIdx = Math.min(curvedSegmentsCount - 1, Math.max(0, Math.floor(t * curvedSegmentsCount)));
+          return { cx, cy, rotZ: theta, rotY: 0, sheetKey: `curved_sheet_${targetSheetIndex}_seg_${segIdx}`, ventSpan: actualCurvedSpan, keyPrefix: 'curved', curvedSegIdx: segIdx };
         });
       } else {
         // Double Slope / Standard Gable
@@ -4119,8 +7995,8 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         const v1_info = getSlopeVentDistInfo('d1', rl);
         const v2_info = getSlopeVentDistInfo('d2', rl);
 
-        const v1 = { ...calcVentWorldPos(cx1, cy1, rl, angle, v1_info.d_vent), rotY: 0, sheetKey: `d1_sheet_${targetSheetIndex}`, ventSpan: v1_info.ventSpan };
-        const v2 = { ...calcVentWorldPos(cx2, cy2, rl, -angle, v2_info.d_vent), rotY: 0, sheetKey: `d2_sheet_${targetSheetIndex}`, ventSpan: v2_info.ventSpan };
+        const v1 = { ...calcVentWorldPos(cx1, cy1, rl, angle, v1_info.d_vent), rotY: 0, sheetKey: `d1_sheet_${targetSheetIndex}`, ventSpan: v1_info.ventSpan, keyPrefix: 'd1', slopeLength: rl, dVent: v1_info.d_vent };
+        const v2 = { ...calcVentWorldPos(cx2, cy2, rl, -angle, v2_info.d_vent), rotY: 0, sheetKey: `d2_sheet_${targetSheetIndex}`, ventSpan: v2_info.ventSpan, keyPrefix: 'd2', slopeLength: rl, dVent: v2_info.d_vent };
 
         if (w >= 7) {
           ventLocations = [v1, v2];
@@ -4130,228 +8006,551 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         }
       }
 
+      const ventPolyColSet = new Set(getPolycarbonateColIndices(numSheets, l, roofEffWidth));
+      const isVentOnSkylightCol = specs.hasPolySheets !== false && ventPolyColSet.has(targetSheetIndex);
+
       ventLocations.forEach((loc, vidx) => {
-        const sheetColor = getPanelColor(loc.sheetKey, specs.roofColor || '#0089b6', 'roof', specs, panelColors);
+        // Resolve exact live sheet color for BOTH lower (inside/under-base) & upper (outside/over-base) overlap strips
+        // by matching the exact roof sub-sheet keys adjacent to cutStart (-X) and cutEnd (+X), plus skylight state.
+        const defaultRoofHex = specs.roofColor || '#0089b6';
+        const baseSheetColor = getPanelColor(loc.sheetKey, defaultRoofHex, 'roof', specs, panelColors);
+        const isRightSlopeLoc = loc.rotZ < -0.001;
+        let negXColor = baseSheetColor;
+        let posXColor = baseSheetColor;
+
+        if (loc.keyPrefix === 'curved') {
+          const segCol = isVentOnSkylightCol
+            ? 'transparent'
+            : getPanelColor(loc.sheetKey, defaultRoofHex, 'roof', specs, panelColors);
+          negXColor = segCol;
+          posXColor = segCol;
+        } else if (loc.slopeLength !== undefined && loc.dVent !== undefined) {
+          const segCount = Math.max(1, Math.ceil(loc.slopeLength / 6));
+          const boundaries = Array.from({ length: segCount + 1 }).map((_, j) => j * (loc.slopeLength! / segCount));
+          const halfSpanLoc = loc.ventSpan / 2;
+          const cutStart = Math.max(0, loc.dVent - halfSpanLoc + 0.10);
+          const cutEnd = Math.min(loc.slopeLength, loc.dVent + halfSpanLoc - 0.10);
+          let negFound = false;
+          let posFound = false;
+          for (let j = 0; j < segCount; j++) {
+            const startVal = boundaries[j];
+            const endVal = boundaries[j + 1];
+            const isSegSkylight = isVentOnSkylightCol && (segCount >= 3 ? j === Math.floor(segCount / 2) : true);
+            const subIntervals: [number, number][] = [];
+            if (!isSegSkylight) {
+              if (startVal < cutStart) subIntervals.push([startVal, Math.min(endVal, cutStart)]);
+              if (endVal > cutEnd) subIntervals.push([Math.max(startVal, cutEnd), endVal]);
+            } else {
+              subIntervals.push([startVal, endVal]);
+            }
+            subIntervals.forEach(([sStart, sEnd], subIdx) => {
+              const segLen = sEnd - sStart;
+              if (segLen <= 0.002) return;
+              const segKey = `${loc.sheetKey}_seg_${j}_${subIdx}`;
+              // Mirror the sliver-inheritance logic from renderRoofPanelArea so touching <0.35m slivers
+              // automatically track the adjoining main roof sheet's color when the user paints it.
+              let lookupKey = segKey;
+              if (segLen < 0.35 && !panelColors[segKey]) {
+                if (Math.abs(sEnd - endVal) < 0.01 && j + 1 < segCount) {
+                  lookupKey = `${loc.sheetKey}_seg_${j + 1}_0`;
+                } else if (Math.abs(sStart - startVal) < 0.01 && j > 0) {
+                  lookupKey = `${loc.sheetKey}_seg_${j - 1}_0`;
+                }
+              }
+              const col = isSegSkylight ? 'transparent' : getPanelColor(lookupKey, defaultRoofHex, 'roof', specs, panelColors);
+              if (Math.abs(sEnd - cutStart) < 0.02 || (isSegSkylight && sStart <= cutStart && sEnd >= cutStart)) {
+                negXColor = col;
+                negFound = true;
+              }
+              if (Math.abs(sStart - cutEnd) < 0.02 || (isSegSkylight && sStart <= cutEnd && sEnd >= cutEnd)) {
+                posXColor = col;
+                posFound = true;
+              }
+            });
+          }
+          if (!negFound && posFound) negXColor = posXColor;
+          if (!posFound && negFound) posXColor = negXColor;
+        }
+
+        const lowerSheetColor = isRightSlopeLoc ? posXColor : negXColor;
+        const upperSheetColor = isRightSlopeLoc ? negXColor : posXColor;
+
         ancillaryElements.push(
-          <SpinningTurboVent key={`vent_${i}_${vidx}`} position={[loc.cx, loc.cy, vz]} rotation={[0, loc.rotY, loc.rotZ]} weatherType={weatherType} specs={specs} sheetColor={sheetColor} ventSpan={loc.ventSpan} />
+          <group
+            key={`vent_${i}_${vidx}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectProduct?.({
+                id: `vent_${i}_${vidx}`,
+                title: 'Wind-Driven Roof Turbo Ventilator',
+                category: 'Accessory',
+                subtitle: `Vent Unit #${i}`,
+                specColorKey: 'roofColor',
+                defaultColor: '#0089b6',
+                specsList: [
+                  { label: 'Throat Diameter', value: '600 mm (24 in) Stainless Steel Turbine' },
+                  { label: 'Base Plate', value: 'FRP / Color-Coated Profiled Roof Base' },
+                  { label: 'Bearing System', value: 'Dual Sealed Zero-Power Ball Bearings' },
+                  { label: 'Base Span', value: fmtLen3D(loc.ventSpan) },
+                ],
+              });
+            }}
+          >
+            <SpinningTurboVent
+              position={[loc.cx, loc.cy, vz]}
+              rotation={[0, loc.rotY, loc.rotZ]}
+              weatherType={weatherType}
+              specs={specs}
+              sheetColor={baseSheetColor}
+              lowerSheetColor={lowerSheetColor}
+              upperSheetColor={upperSheetColor}
+              ventSpan={loc.ventSpan}
+            />
+          </group>
         );
       });
     }
   }
 
   if (specs.hasWalls !== false && (specs.hasWindows !== false || specs.hasLouvers !== false || specs.hasProfileGate !== false)) {
-    const awningRadius = 0.35;
+    const awningRadius = 0.34;
+    const wallProfile3D = specs.wallProfile || '7v Profile';
+    const wallEffWidth3D = wallProfile3D === '6v Profile' ? 0.99 : (wallProfile3D === '7v Profile' ? 1.188 : 1.0);
+    const numZSheets3D = Math.ceil(l / wallEffWidth3D - 0.001);
+    const numXSheets3D = Math.ceil(w / wallEffWidth3D - 0.001);
 
-    // Gate variables
-    const isGateActive = specs.hasProfileGate !== false;
-    const gPos = specs.profileGatePosition || 'Front';
-    const isFrontOrBackGate = gPos === 'Front' || gPos === 'Back';
-    const gW = Math.min(4, (isFrontOrBackGate ? w : l) * 0.6);
-    const gH = Math.min(3, h * 0.8);
+    // Sheet-aligned Rolling Shutter layout
+    const shutterLayout3D = getRollingShutterLayout(specs);
+    const isGateActive = shutterLayout3D !== null;
+    const isLeftGate = shutterLayout3D?.wall === 'Left';
+    const isRightGate = shutterLayout3D?.wall === 'Right';
+    const isFrontGate = shutterLayout3D?.wall === 'Front';
+    const isBackGate = shutterLayout3D?.wall === 'Back';
 
-    const isLeftGate = isGateActive && gPos === 'Left';
-    const isRightGate = isGateActive && gPos === 'Right';
-    const isFrontGate = isGateActive && gPos === 'Front';
-    const isBackGate = isGateActive && gPos === 'Back';
+    // Build profile-aligned crimped canopy sheets across an installed opening span + weather side margins,
+    // clamped cleanly inside the host wall bounds while preserving exact rib phase alignment with wall sheets behind it.
+    const buildAlignedCanopyLayout = (
+      wallName: 'Left' | 'Right' | 'Front' | 'Back',
+      centerCoord: number,
+      openingW: number,
+      sideMargin: number
+    ) => {
+      let wallLocalMin = -openingW / 2 - sideMargin;
+      let wallLocalMax = openingW / 2 + sideMargin;
+      if (wallName === 'Front') {
+        wallLocalMin = Math.max(centerCoord - w / 2 + 0.02, -openingW / 2 - sideMargin);
+        wallLocalMax = Math.min(centerCoord + w / 2 - 0.02, openingW / 2 + sideMargin);
+      } else if (wallName === 'Back') {
+        wallLocalMin = Math.max(-w / 2 - centerCoord + 0.02, -openingW / 2 - sideMargin);
+        wallLocalMax = Math.min(w / 2 - centerCoord - 0.02, openingW / 2 + sideMargin);
+      } else if (wallName === 'Left') {
+        wallLocalMin = Math.max(-centerCoord + 0.02, -openingW / 2 - sideMargin);
+        wallLocalMax = Math.min(l - centerCoord - 0.02, openingW / 2 + sideMargin);
+      } else {
+        // Right wall: worldZ = centerCoord - localX
+        wallLocalMin = Math.max(centerCoord - l + 0.02, -openingW / 2 - sideMargin);
+        wallLocalMax = Math.min(centerCoord - 0.02, openingW / 2 + sideMargin);
+      }
+      if (wallLocalMax <= wallLocalMin + 0.05) {
+        wallLocalMin = -openingW / 2;
+        wallLocalMax = openingW / 2;
+      }
 
-    const renderWindow = (keyStr: string, px: number, py: number, pz: number, rotY: number, openingW: number, openingH: number) => {
-      const glassW = Math.max(0.2, openingW - 0.06);
-      const canopyW = openingW + 0.04;
-      ancillaryElements.push(
-        <group key={keyStr} position={[px, py, pz]} rotation={[0, rotY, 0]}>
-          {/* Glass plane flush inside single vertical sheet width */}
-          <mesh receiveShadow position={[0, 0, 0]}>
-            <planeGeometry args={[glassW, openingH]} />
-            <meshStandardMaterial color="#87CEEB" roughness={0.1} metalness={0.8} transparent opacity={0.7} side={THREE.DoubleSide} />
-          </mesh>
-          {/* Outer Frame matching exact sheet width */}
-          <mesh position={[0, 0, 0]}>
-            <boxGeometry args={[openingW, openingH + 0.06, 0.03]} />
-            <meshStandardMaterial color="#334155" roughness={0.5} metalness={0.8} />
-          </mesh>
-          {/* Crimped Sheet Awning Canopy */}
-          {specs.hasCrimpedSheets !== false && (
-            <group position={[0, openingH / 2 + 0.05 - awningRadius, 0]}>
-              <mesh receiveShadow rotation={[0, 0, Math.PI / 2]}>
-                <cylinderGeometry args={[awningRadius, awningRadius, canopyW, 24, 1, true, 0, Math.PI / 2]} />
-                <meshStandardMaterial color={specs.crimpedSheetsColor || specs.roofColor || '#0089b6'} side={THREE.DoubleSide} roughness={0.3} />
-              </mesh>
-              {/* Structural End Brackets */}
-              {[-openingW / 2 + 0.02, openingW / 2 - 0.02].map((bx, idx) => (
-                <group key={idx} position={[bx, 0, 0]}>
-                  <mesh position={[0, awningRadius / 2, 0.01]}>
-                    <boxGeometry args={[0.02, awningRadius, 0.02]} />
-                    <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
-                  </mesh>
-                  <mesh position={[0, awningRadius / 2, awningRadius / 2]} rotation={[Math.PI / 4, 0, 0]}>
-                    <boxGeometry args={[0.02, awningRadius * Math.SQRT2, 0.02]} />
-                    <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
-                  </mesh>
-                </group>
-              ))}
-            </group>
-          )}
-        </group>
-      );
+      const sheets: CrimpedSheetColumnSpec[] = [];
+      let cursor = wallLocalMin;
+      while (cursor < wallLocalMax - 0.002) {
+        const segW = Math.min(wallEffWidth3D, wallLocalMax - cursor);
+        const x0 = cursor;
+        const x1 = cursor + segW;
+        let xOffset = 0;
+        let mirrorX = false;
+        if (wallName === 'Front') {
+          xOffset = centerCoord - x1;
+          mirrorX = true;
+        } else if (wallName === 'Back') {
+          xOffset = centerCoord + x0;
+          mirrorX = false;
+        } else if (wallName === 'Left') {
+          xOffset = centerCoord + x0;
+          mirrorX = false;
+        } else {
+          xOffset = x0 - centerCoord;
+          mirrorX = false;
+        }
+        sheets.push({
+          localXStart: x0,
+          width: segW,
+          xOffset,
+          mirrorX,
+        });
+        cursor = x1;
+      }
+
+      const totalWidth = wallLocalMax - wallLocalMin;
+      const centerX = (wallLocalMin + wallLocalMax) / 2;
+      return { sheets, totalWidth, centerX, minX: wallLocalMin, maxX: wallLocalMax };
     };
 
-    const renderLouver = (keyStr: string, px: number, py: number, pz: number, rotY: number, openingW: number, openingH: number) => {
+    const renderWindow = (
+      keyStr: string,
+      px: number,
+      py: number,
+      pz: number,
+      rotY: number,
+      openingW: number,
+      openingH: number,
+      wallName: 'Left' | 'Right' | 'Front' | 'Back',
+      _colIdx: number
+    ) => {
+      const crimpedColor = specs.crimpedSheetsColor || specs.wallColor || specs.roofColor || '#0089b6';
+      const trimColor = specs.wallColor || '#0089b6';
+      const centerCoord = wallName === 'Left' || wallName === 'Right' ? pz : px;
+      const winCanopyDims = getWindowCanopyDims(openingH, h, py + openingH / 2);
+      const winCanopy = buildAlignedCanopyLayout(wallName, centerCoord, openingW, winCanopyDims.sideMargin);
+      const winBracketPositions =
+        winCanopy.totalWidth > 2.2
+          ? [winCanopy.minX + 0.06, winCanopy.centerX, winCanopy.maxX - 0.06]
+          : [winCanopy.minX + 0.06, winCanopy.maxX - 0.06];
       ancillaryElements.push(
-        <PolycarbonateLouver
+        <group
           key={keyStr}
-          keyStr={keyStr}
           position={[px, py, pz]}
           rotation={[0, rotY, 0]}
-          width={openingW}
-          height={openingH}
-          wallProfile={specs.wallProfile || '7v Profile'}
-          specs={specs}
-        />
-      );
-    };
-
-    const renderProfileGate = (px: number, py: number, pz: number, rotY: number, gateWidth: number, gateHeight: number) => {
-      const gateAwningRadius = 0.45;
-      const gateColor = specs.wallColor || '#0089b6';
-      const crimpedColor = specs.crimpedSheetsColor || specs.roofColor || gateColor;
-
-      ancillaryElements.push(
-        <group key="profile_gate_3d" position={[px, py, pz]} rotation={[0, rotY, 0]}>
-          {/* Outer Door Frame & Top Guide Track */}
-          <mesh position={[0, gateHeight + 0.04, 0]} castShadow receiveShadow>
-            <boxGeometry args={[gateWidth + 0.16, 0.12, 0.08]} />
-            <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
-          </mesh>
-          <mesh position={[-gateWidth / 2 - 0.04, gateHeight / 2, 0]} castShadow receiveShadow>
-            <boxGeometry args={[0.08, gateHeight + 0.08, 0.08]} />
-            <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
-          </mesh>
-          <mesh position={[gateWidth / 2 + 0.04, gateHeight / 2, 0]} castShadow receiveShadow>
-            <boxGeometry args={[0.08, gateHeight + 0.08, 0.08]} />
-            <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
-          </mesh>
-
-          {/* Profile Gate Sliding Panels Clad in Corrugated Profile Sheet */}
-          {/* Left Gate Leaf */}
-          <group position={[-gateWidth / 4 + 0.02, gateHeight / 2, 0.02]}>
-            <mesh castShadow receiveShadow>
-              <boxGeometry args={[gateWidth / 2 - 0.03, gateHeight - 0.05, 0.025]} />
-              <meshStandardMaterial color={gateColor} roughness={0.35} metalness={0.6} envMapIntensity={1.2} />
-            </mesh>
-            <mesh position={[0, 0, 0.005]}>
-              <boxGeometry args={[gateWidth / 2 - 0.01, gateHeight - 0.03, 0.02]} />
-              <meshStandardMaterial color="#1e293b" roughness={0.5} metalness={0.8} />
-            </mesh>
-            <mesh position={[0, 0, 0.01]}>
-              <boxGeometry args={[gateWidth / 2 - 0.06, gateHeight - 0.08, 0.015]} />
-              <meshStandardMaterial color={gateColor} roughness={0.3} metalness={0.5} />
-            </mesh>
-            <mesh position={[gateWidth / 4 - 0.08, 0, 0.025]}>
-              <boxGeometry args={[0.02, 0.25, 0.03]} />
-              <meshStandardMaterial color="#cbd5e1" roughness={0.2} metalness={0.9} />
-            </mesh>
-          </group>
-
-          {/* Right Gate Leaf */}
-          <group position={[gateWidth / 4 - 0.02, gateHeight / 2, -0.01]}>
-            <mesh castShadow receiveShadow>
-              <boxGeometry args={[gateWidth / 2 - 0.03, gateHeight - 0.05, 0.025]} />
-              <meshStandardMaterial color={gateColor} roughness={0.35} metalness={0.6} envMapIntensity={1.2} />
-            </mesh>
-            <mesh position={[0, 0, 0.005]}>
-              <boxGeometry args={[gateWidth / 2 - 0.01, gateHeight - 0.03, 0.02]} />
-              <meshStandardMaterial color="#1e293b" roughness={0.5} metalness={0.8} />
-            </mesh>
-            <mesh position={[0, 0, 0.01]}>
-              <boxGeometry args={[gateWidth / 2 - 0.06, gateHeight - 0.08, 0.015]} />
-              <meshStandardMaterial color={gateColor} roughness={0.3} metalness={0.5} />
-            </mesh>
-            <mesh position={[-gateWidth / 4 + 0.08, 0, 0.025]}>
-              <boxGeometry args={[0.02, 0.25, 0.03]} />
-              <meshStandardMaterial color="#cbd5e1" roughness={0.2} metalness={0.9} />
-            </mesh>
-          </group>
-
-          {/* Crimped Sheet Awning Canopy Hood over Profile Gate */}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectProduct?.({
+              id: keyStr,
+              title: 'Industrial Aluminum Sliding Window',
+              category: 'Accessory',
+              subtitle: `Sheet-Aligned Wall Opening (1.0 m Sill)`,
+              specColorKey: specs.hasCrimpedSheets !== false ? 'crimpedSheetsColor' : undefined,
+              defaultColor: crimpedColor,
+              specsList: [
+                { label: 'Opening Width', value: fmtLen3D(openingW) },
+                { label: 'Opening Height', value: fmtLen3D(openingH) },
+                { label: 'Sill Elevation', value: fmtLen3D(Math.max(0, py - openingH / 2)) },
+                { label: 'Frame', value: '2-Track Powder-Coated Aluminum Sliding Sash + J-Flashing' },
+                { label: 'Glazing', value: '5 mm Tinted Tempered Float Glass' },
+                {
+                  label: 'Weather Canopy',
+                  value:
+                    specs.hasCrimpedSheets !== false
+                      ? `${wallProfile3D} Sloped Crimped Canopy (${fmtLen3D(winCanopy.totalWidth)} span × ${fmtLen3D(winCanopyDims.projection)} projection)`
+                      : 'None',
+                },
+              ],
+            });
+          }}
+        >
+          {/* Hollow 2-Track Industrial Aluminum Sliding Window with perimeter flashing & weather sill */}
+          <IndustrialSlidingWindow width={openingW} height={openingH} trimColor={trimColor} />
+          {/* Profile-Matched Sloped Cantilever Crimped Canopy seated cleanly above window head trim */}
           {specs.hasCrimpedSheets !== false && (
-            <group position={[0, gateHeight + 0.08, 0]}>
-              <mesh receiveShadow castShadow rotation={[0, 0, Math.PI / 2]}>
-                <cylinderGeometry args={[gateAwningRadius, gateAwningRadius, gateWidth + 0.4, 32, 1, true, 0, Math.PI / 2]} />
-                <meshStandardMaterial
-                  color={crimpedColor}
-                  side={THREE.DoubleSide}
-                  roughness={0.3}
-                  metalness={0.5}
-                />
-              </mesh>
-              {/* Corrugated Profile Ridges along Crimped Sheet */}
-              {Array.from({ length: 9 }).map((_, rIdx) => {
-                const rx = - (gateWidth + 0.36) / 2 + (rIdx / 8) * (gateWidth + 0.36);
-                return (
-                  <mesh key={`gate_ridge_${rIdx}`} position={[rx, 0, 0]} rotation={[0, 0, Math.PI / 2]}>
-                    <cylinderGeometry args={[gateAwningRadius + 0.008, gateAwningRadius + 0.008, 0.02, 32, 1, true, 0, Math.PI / 2]} />
-                    <meshStandardMaterial color={crimpedColor} side={THREE.DoubleSide} roughness={0.25} metalness={0.6} />
-                  </mesh>
-                );
-              })}
-              {[- (gateWidth + 0.35) / 2, 0, (gateWidth + 0.35) / 2].map((bx, idx) => (
-                <group key={`gate_bracket_${idx}`} position={[bx, 0, 0]}>
-                  <mesh position={[0, gateAwningRadius / 2, 0.01]}>
-                    <boxGeometry args={[0.03, gateAwningRadius, 0.03]} />
-                    <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
-                  </mesh>
-                  <mesh position={[0, gateAwningRadius / 2, gateAwningRadius / 2]} rotation={[Math.PI / 4, 0, 0]}>
-                    <boxGeometry args={[0.03, gateAwningRadius * Math.SQRT2, 0.03]} />
-                    <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
-                  </mesh>
-                </group>
-              ))}
+            <group position={[0, openingH / 2 + 0.055, 0]}>
+              <CrimpedProfileCanopy
+                sheets={winCanopy.sheets}
+                totalWidth={winCanopy.totalWidth}
+                centerX={winCanopy.centerX}
+                profileType={wallProfile3D}
+                radius={winCanopyDims.noseRadius}
+                straightZ={winCanopyDims.straightZ}
+                slopeAngle={winCanopyDims.slopeAngle}
+                colorHex={crimpedColor}
+                bracketPositions={winBracketPositions}
+              />
             </group>
           )}
         </group>
       );
     };
 
-    // Place every window & louver flush within its single turbo-vent-aligned vertical wall sheet column
+    const renderLouver = (
+      keyStr: string,
+      px: number,
+      py: number,
+      pz: number,
+      rotY: number,
+      openingW: number,
+      openingH: number,
+      wallName: 'Left' | 'Right' | 'Front' | 'Back',
+      colIdx: number
+    ) => {
+      const centerCoord = wallName === 'Left' || wallName === 'Right' ? pz : px;
+      const x0 = -openingW / 2;
+      const x1 = openingW / 2;
+      let louverXOffset = 0;
+      let louverMirrorX = false;
+      if (wallName === 'Front') {
+        louverXOffset = centerCoord - x1;
+        louverMirrorX = true;
+      } else if (wallName === 'Back') {
+        louverXOffset = centerCoord + x0;
+        louverMirrorX = false;
+      } else if (wallName === 'Left') {
+        louverXOffset = centerCoord + x0;
+        louverMirrorX = false;
+      } else {
+        louverXOffset = x0 - centerCoord;
+        louverMirrorX = false;
+      }
+
+      // Resolve exact wall cladding sheet colors directly above and below this louver so the
+      // upper cladding overlap, lower cladding overlap, and PVC screw caps match the painted column.
+      const sideCode = wallName === 'Left' ? 'l' : wallName === 'Right' ? 'r' : wallName === 'Front' ? 'f' : 'b';
+      const girtSpacingL = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
+      const eaveWallTopL = getWallTopY(-w / 2);
+      const maxWallTopL = Math.max(eaveWallTopL, getWallTopY(0), getWallTopY(w / 2));
+      const uniformBotHL = getUniformBottomWallHeight(h, maxWallTopL, 6.0, girtSpacingL, specs.frameType === 'Truss');
+      const colWallTopH =
+        wallName === 'Left'
+          ? getWallTopY(-w / 2)
+          : wallName === 'Right'
+          ? getWallTopY(w / 2)
+          : getWallTopY(centerCoord);
+      const colVertSegs = getWallColumnVerticalSegments(colWallTopH, uniformBotHL, 6.0, girtSpacingL);
+      const findSegIdxForY = (yQuery: number) => {
+        for (let s = colVertSegs.length - 1; s >= 0; s--) {
+          if (yQuery >= colVertSegs[s].yMin - 0.02 && yQuery <= colVertSegs[s].yMax + 0.02) return s;
+        }
+        return 0;
+      };
+      const lowerSegIdx = findSegIdxForY(py - openingH / 2 - 0.05);
+      const upperSegIdx = findSegIdxForY(py + openingH / 2 + 0.05);
+      const defaultWallHex = specs.wallColor || '#0089b6';
+      const lowerLouverWallColor = getPanelColor(`wall_${sideCode}_${colIdx}_${lowerSegIdx}`, defaultWallHex, 'wall', specs, panelColors);
+      const upperLouverWallColor = getPanelColor(`wall_${sideCode}_${colIdx}_${upperSegIdx}`, defaultWallHex, 'wall', specs, panelColors);
+
+      ancillaryElements.push(
+        <group
+          key={keyStr}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectProduct?.({
+              id: keyStr,
+              title: 'Polycarbonate Ventilation Louver',
+              category: 'Accessory',
+              subtitle: `Girt-Mounted 1680 mm Intake Louver`,
+              specsList: [
+                { label: 'Opening Width', value: fmtLen3D(openingW) },
+                { label: 'Opening Height', value: `${Math.round(openingH * 1000)} mm (${fmtLen3D(openingH)})` },
+                { label: 'Mounting', value: 'Between Consecutive Wall Girts w/ Upper Sheet Overlap' },
+                { label: 'Profile Match', value: `${wallProfile3D} Phase-Aligned Corrugation` },
+                { label: 'Blades', value: 'UV-Stabilized Polycarbonate Weather Blades' },
+              ],
+            });
+          }}
+        >
+          <PolycarbonateLouver
+            keyStr={keyStr}
+            position={[px, py, pz]}
+            rotation={[0, rotY, 0]}
+            width={openingW}
+            height={openingH}
+            wallProfile={wallProfile3D}
+            xOffset={louverXOffset}
+            mirrorX={louverMirrorX}
+            upperSheetColor={upperLouverWallColor}
+            lowerSheetColor={lowerLouverWallColor}
+            specs={specs}
+          />
+        </group>
+      );
+    };
+
+    const renderRollingShutter = (
+      px: number,
+      py: number,
+      pz: number,
+      rotY: number,
+      gateWidth: number,
+      gateHeight: number,
+      layout: RollingShutterLayout
+    ) => {
+      const hoodHeight = 0.34;
+      const hoodDepth = 0.34;
+      const crimpedColor = specs.crimpedSheetsColor || specs.wallColor || specs.roofColor || '#0089b6';
+      const shutterTex = resources.shutterTex;
+
+      // Size rolling shutter canopy outward projection, developed sheet length & side margins based on shutter height
+      // to guarantee reliable water-shed protection past the roller hood and doorway threshold.
+      const gateCanopyDims = getRollingShutterCanopyDims(gateHeight, h);
+      const gateCanopy = buildAlignedCanopyLayout(layout.wall, layout.centerCoord, gateWidth, gateCanopyDims.sideMargin);
+      const gateBracketPositions =
+        gateCanopy.totalWidth > 3.6
+          ? [
+              gateCanopy.minX + 0.08,
+              gateCanopy.minX + gateCanopy.totalWidth / 3,
+              gateCanopy.minX + (2 * gateCanopy.totalWidth) / 3,
+              gateCanopy.maxX - 0.08,
+            ]
+          : gateCanopy.totalWidth > 2.2
+          ? [gateCanopy.minX + 0.08, gateCanopy.centerX, gateCanopy.maxX - 0.08]
+          : [gateCanopy.minX + 0.08, gateCanopy.maxX - 0.08];
+
+      ancillaryElements.push(
+        <group
+          key="rolling_shutter_3d"
+          position={[px, py, pz]}
+          rotation={[0, rotY, 0]}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectProduct?.({
+              id: 'rolling_shutter_3d',
+              title: 'Industrial Rolling Shutter Gate',
+              category: 'Accessory',
+              subtitle: `${specs.profileGatePosition || 'Front'} Wall Access Gate`,
+              specColorKey: specs.hasCrimpedSheets !== false ? 'crimpedSheetsColor' : undefined,
+              defaultColor: crimpedColor,
+              specsList: [
+                { label: 'Clear Width', value: fmtLen3D(gateWidth) },
+                { label: 'Clear Height', value: fmtLen3D(gateHeight) },
+                { label: 'Curtain Slats', value: '18G Galvanized Interlocking Steel Slats' },
+                { label: 'Drive & Hood', value: 'Heavy-Duty Guide Channels + Enclosed Roller Drum Hood' },
+                {
+                  label: 'Weather Canopy',
+                  value:
+                    specs.hasCrimpedSheets !== false
+                      ? `${gateCanopy.sheets.length} × ${wallProfile3D} Crimped Sheets (${fmtLen3D(gateCanopy.totalWidth)} span × ${fmtLen3D(gateCanopyDims.projection)} projection / ${fmtLen3D(gateCanopyDims.developedSheetLen)} sheet)`
+                      : 'None',
+                },
+              ],
+            });
+          }}
+        >
+          {/* Heavy-Duty Vertical Side Guide Channels (Left & Right C-Tracks) */}
+          <mesh position={[-gateWidth / 2 - 0.045, gateHeight / 2, 0.025]} castShadow receiveShadow>
+            <boxGeometry args={[0.09, gateHeight + 0.06, 0.11]} />
+            <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+          </mesh>
+          <mesh position={[gateWidth / 2 + 0.045, gateHeight / 2, 0.025]} castShadow receiveShadow>
+            <boxGeometry args={[0.09, gateHeight + 0.06, 0.11]} />
+            <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+          </mesh>
+
+          {/* Top Lintel Header Channel */}
+          <mesh position={[0, gateHeight + 0.02, 0.015]} castShadow receiveShadow>
+            <boxGeometry args={[gateWidth + 0.18, 0.06, 0.1]} />
+            <meshStandardMaterial color="#1e293b" roughness={0.45} metalness={0.85} />
+          </mesh>
+
+          {/* Galvanized Interlocking Slat Curtain */}
+          <mesh position={[0, gateHeight / 2 + 0.03, 0.015]} castShadow receiveShadow>
+            <boxGeometry args={[gateWidth - 0.02, gateHeight - 0.06, 0.032]} />
+            <meshStandardMaterial
+              map={shutterTex.map}
+              bumpMap={shutterTex.bumpMap}
+              bumpScale={0.018}
+              color="#d1d5db"
+              roughness={0.32}
+              metalness={0.78}
+              envMapIntensity={1.1}
+            />
+          </mesh>
+
+          {/* Reinforced Bottom T-Bar Lock Rail */}
+          <mesh position={[0, 0.055, 0.032]} castShadow receiveShadow>
+            <boxGeometry args={[gateWidth - 0.01, 0.11, 0.055]} />
+            <meshStandardMaterial color="#1e293b" roughness={0.4} metalness={0.85} />
+          </mesh>
+
+          {/* Recessed Lift Handles & Center Slide-Bolt Lock Plate */}
+          {[-gateWidth * 0.28, gateWidth * 0.28].map((hx, idx) => (
+            <mesh key={`shutter_handle_${idx}`} position={[hx, 0.15, 0.048]} castShadow>
+              <boxGeometry args={[0.16, 0.035, 0.035]} />
+              <meshStandardMaterial color="#cbd5e1" roughness={0.25} metalness={0.9} />
+            </mesh>
+          ))}
+          <mesh position={[0, 0.12, 0.052]}>
+            <boxGeometry args={[0.14, 0.08, 0.03]} />
+            <meshStandardMaterial color="#0f172a" roughness={0.4} metalness={0.9} />
+          </mesh>
+
+          {/* Top Roller Drum Hood Box (Galvanized/Coated Enclosure above Opening) */}
+          <group position={[0, gateHeight + hoodHeight / 2 + 0.03, hoodDepth / 2 - 0.02]}>
+            {/* Main Hood Casing */}
+            <mesh castShadow receiveShadow>
+              <boxGeometry args={[gateWidth + 0.22, hoodHeight, hoodDepth]} />
+              <meshStandardMaterial color="#475569" roughness={0.38} metalness={0.75} envMapIntensity={1.0} />
+            </mesh>
+            {/* Front Hood Fascia Lip */}
+            <mesh position={[0, -hoodHeight / 2 + 0.02, hoodDepth / 2 + 0.006]}>
+              <boxGeometry args={[gateWidth + 0.24, 0.04, 0.015]} />
+              <meshStandardMaterial color="#1e293b" roughness={0.4} metalness={0.85} />
+            </mesh>
+            {/* Left & Right Steel End Brackets */}
+            {[-gateWidth / 2 - 0.11, gateWidth / 2 + 0.11].map((ex, idx) => (
+              <mesh key={`hood_end_${idx}`} position={[ex, 0, 0]} castShadow>
+                <boxGeometry args={[0.03, hoodHeight + 0.03, hoodDepth + 0.03]} />
+                <meshStandardMaterial color="#1e293b" roughness={0.45} metalness={0.85} />
+              </mesh>
+            ))}
+            {/* Side Motor / Gear Drive Housing Box */}
+            <mesh position={[gateWidth / 2 + 0.19, -0.02, 0.01]} castShadow>
+              <boxGeometry args={[0.14, 0.24, 0.22]} />
+              <meshStandardMaterial color="#334155" roughness={0.4} metalness={0.8} />
+            </mesh>
+          </group>
+
+          {/* Profile-Matched Crimped Sheet Weather Canopy sized for shutter-height water protection */}
+          {specs.hasCrimpedSheets !== false && (
+            <group position={[0, gateHeight + hoodHeight + 0.045, 0]}>
+              <CrimpedProfileCanopy
+                sheets={gateCanopy.sheets}
+                totalWidth={gateCanopy.totalWidth}
+                centerX={gateCanopy.centerX}
+                profileType={wallProfile3D}
+                radius={gateCanopyDims.noseRadius}
+                straightZ={gateCanopyDims.straightZ}
+                slopeAngle={gateCanopyDims.slopeAngle}
+                colorHex={crimpedColor}
+                bracketPositions={gateBracketPositions}
+              />
+            </group>
+          )}
+        </group>
+      );
+    };
+
+    // Place every window & louver flush within its vertical wall sheet column (louvers aligned 1:1 to turbo vents)
     const wallOpenings3D = getWallOpeningsLayout(specs);
     wallOpenings3D.forEach((o, idx) => {
       const keyStr = `${o.type}_${o.wall}_${o.colIdx}_${idx}`;
       if (o.wall === 'Left') {
         if (o.type === 'window') {
-          renderWindow(keyStr, -w / 2 - 0.01, o.yCenter, o.centerCoord, -Math.PI / 2, o.sheetWidth, o.height);
+          renderWindow(keyStr, -w / 2 - 0.01, o.yCenter, o.centerCoord, -Math.PI / 2, o.sheetWidth, o.height, 'Left', o.colIdx);
         } else {
-          renderLouver(keyStr, -w / 2 - 0.011, o.yCenter, o.centerCoord, -Math.PI / 2, o.sheetWidth, o.height);
+          renderLouver(keyStr, -w / 2 - 0.01, o.yCenter, o.centerCoord, -Math.PI / 2, o.sheetWidth, o.height, 'Left', o.colIdx);
         }
       } else if (o.wall === 'Right') {
         if (o.type === 'window') {
-          renderWindow(keyStr, w / 2 + 0.01, o.yCenter, o.centerCoord, Math.PI / 2, o.sheetWidth, o.height);
+          renderWindow(keyStr, w / 2 + 0.01, o.yCenter, o.centerCoord, Math.PI / 2, o.sheetWidth, o.height, 'Right', o.colIdx);
         } else {
-          renderLouver(keyStr, w / 2 + 0.011, o.yCenter, o.centerCoord, Math.PI / 2, o.sheetWidth, o.height);
+          renderLouver(keyStr, w / 2 + 0.01, o.yCenter, o.centerCoord, Math.PI / 2, o.sheetWidth, o.height, 'Right', o.colIdx);
         }
       } else if (o.wall === 'Front') {
         if (o.type === 'window') {
-          renderWindow(keyStr, o.centerCoord, o.yCenter, -0.01, 0, o.sheetWidth, o.height);
+          renderWindow(keyStr, o.centerCoord, o.yCenter, -0.01, Math.PI, o.sheetWidth, o.height, 'Front', o.colIdx);
         } else {
-          renderLouver(keyStr, o.centerCoord, o.yCenter, -0.011, Math.PI, o.sheetWidth, o.height);
+          renderLouver(keyStr, o.centerCoord, o.yCenter, -0.01, Math.PI, o.sheetWidth, o.height, 'Front', o.colIdx);
         }
       } else {
         if (o.type === 'window') {
-          renderWindow(keyStr, o.centerCoord, o.yCenter, l + 0.01, Math.PI, o.sheetWidth, o.height);
+          renderWindow(keyStr, o.centerCoord, o.yCenter, l + 0.01, 0, o.sheetWidth, o.height, 'Back', o.colIdx);
         } else {
-          renderLouver(keyStr, o.centerCoord, o.yCenter, l + 0.011, 0, o.sheetWidth, o.height);
+          renderLouver(keyStr, o.centerCoord, o.yCenter, l + 0.01, 0, o.sheetWidth, o.height, 'Back', o.colIdx);
         }
       }
     });
 
-    if (isGateActive) {
+    if (isGateActive && shutterLayout3D) {
       if (isFrontGate) {
-        renderProfileGate(0, 0, -0.01, Math.PI, gW, gH);
+        renderRollingShutter(shutterLayout3D.centerCoord, 0, -0.01, Math.PI, shutterLayout3D.gateWidth, shutterLayout3D.gateHeight, shutterLayout3D);
       } else if (isBackGate) {
-        renderProfileGate(0, 0, l + 0.01, 0, gW, gH);
+        renderRollingShutter(shutterLayout3D.centerCoord, 0, l + 0.01, 0, shutterLayout3D.gateWidth, shutterLayout3D.gateHeight, shutterLayout3D);
       } else if (isLeftGate) {
-        renderProfileGate(-w / 2 - 0.01, 0, l / 2, -Math.PI / 2, gW, gH);
+        renderRollingShutter(-w / 2 - 0.01, 0, shutterLayout3D.centerCoord, -Math.PI / 2, shutterLayout3D.gateWidth, shutterLayout3D.gateHeight, shutterLayout3D);
       } else if (isRightGate) {
-        renderProfileGate(w / 2 + 0.01, 0, l / 2, Math.PI / 2, gW, gH);
+        renderRollingShutter(w / 2 + 0.01, 0, shutterLayout3D.centerCoord, Math.PI / 2, shutterLayout3D.gateWidth, shutterLayout3D.gateHeight, shutterLayout3D);
       }
     }
   }
@@ -4395,9 +8594,9 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     if (i === 0) z = 0.35;
     else if (i === numFrames - 1) z = l - 0.35;
     
-    const gateW = Math.min(4, l * 0.6);
-    const inLeftGate = specs.hasProfileGate !== false && specs.profileGatePosition === 'Left' && z >= l/2 - gateW/2 && z <= l/2 + gateW/2;
-    const inRightGate = specs.hasProfileGate !== false && specs.profileGatePosition === 'Right' && z >= l/2 - gateW/2 && z <= l/2 + gateW/2;
+    const structShutter = getRollingShutterLayout(specs);
+    const inLeftGate = structShutter?.wall === 'Left' && z >= structShutter.gateStart && z <= structShutter.gateEnd;
+    const inRightGate = structShutter?.wall === 'Right' && z >= structShutter.gateStart && z <= structShutter.gateEnd;
 
     if (specs.hasPrimarySteel !== false) {
       if (!inLeftGate) {
@@ -4574,7 +8773,7 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
           const roofH = (w / 2) * (specs.roofSlope / 100) * 1.5;
           if (curvedRafterTubeGeo) {
             structuralElements.push(
-              <mesh receiveShadow key={`truss_curved_top_${i}`} position={[0, 0, z]} geometry={curvedRafterTubeGeo}>
+              <mesh receiveShadow key={`truss_curved_top_${i}`} position={[0, 0, z]} geometry={curvedRafterTubeGeo} dispose={null}>
                 {rafterMaterial}
               </mesh>
             );
@@ -4857,7 +9056,7 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       } else if (specs.roofType === 'Curved') {
          if (curvedRafterTubeGeo) {
            structuralElements.push(
-             <mesh receiveShadow key={`raf_${i}`} position={[0, 0, z]} geometry={curvedRafterTubeGeo}>
+             <mesh receiveShadow key={`raf_${i}`} position={[0, 0, z]} geometry={curvedRafterTubeGeo} dispose={null}>
                {rafterMaterial}
              </mesh>
            );
@@ -4910,11 +9109,18 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     }
 
     const addPurlinWithCleats = (px: number, py: number, angle: number, keyStr: string) => {
-      // 1. Purlin Beam aligned with slope (shortened slightly at each end to stay inside gable walls)
+      // 1. Purlin Beam aligned with slope:
+      // Keep bottom seated flush on rafter/truss (purlinYOffset - 0.075), while recessing top 32mm below
+      // the roof sheet valley (purlinYOffset + 0.075) and silver bubble insulation layer (-0.012) so
+      // purlins never Z-fight or show through from the exterior view; inset 60mm from front/back endwalls.
+      const purlinTopClearance = 0.032;
+      const purlinHeight = 0.15 - purlinTopClearance;
+      const purlinMeshY = purlinYOffset - purlinTopClearance / 2;
+      const purlinLength = Math.max(0.2, l - 0.12);
       structuralElements.push(
         <group key={`${keyStr}_purlin_grp`} position={[px, py, l/2]} rotation={[0, 0, angle]}>
-          <mesh receiveShadow key={keyStr} position={[0, purlinYOffset, 0]}>
-            <boxGeometry args={[0.15, 0.15, l - 0.04]} />
+          <mesh receiveShadow key={keyStr} position={[0, purlinMeshY, 0]}>
+            <boxGeometry args={[0.15, purlinHeight, purlinLength]} />
             {purlinMaterial}
           </mesh>
         </group>
@@ -4946,39 +9152,101 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         );
       }
 
-      // 3. SDScrews (Roof) aligned with slope
+      // 3. SDScrews (Roof) aligned with slope — PVC cap color dynamically matches each underlying roof sheet
       if (specs.hasSDScrews !== false && specs.hasRoof !== false) {
         const hasCaps = specs.hasPVCCaps !== false;
-        const r = hasCaps ? 0.015 : 0.0075;
-        const d = hasCaps ? 0.01 : 0.005;
-        const sdMat = hasCaps ? (
-          <meshStandardMaterial color={specs.pvcCapColor || "#0089b6"} roughness={0.8} />
-        ) : (
-          <meshStandardMaterial color="#cbd5e1" roughness={0.2} metalness={0.9} />
-        );
+        const r = hasCaps ? 0.015 : 0.0085;
         const isStandard = specs.roofProfile === 'Standard';
         const peakH = isStandard ? 0.018 : 0.030;
-        const screwYOffset = purlinYOffset + 0.075 + peakH + d/2;
+        // Seat EPDM washer directly flush on top of corrugated crest (y=0 of threaded SD screw geometry)
+        const screwYOffset = purlinYOffset + 0.075 + peakH - 0.001;
 
+        const ridgeCapThickness = 0.010;
+        const ridgeWingLen = 0.34;
         let finalScrewYOffset = screwYOffset;
-        if (keyStr.startsWith("purlin_ridge") && specs.hasRidgeCap !== false) {
+        let screwLocalX = 0;
+
+        const isGableRidge = keyStr.startsWith("purlin_ridge") && specs.hasRidgeCap !== false && specs.roofType !== 'Single Slope';
+        const isCurvedUnderRidge =
+          keyStr.startsWith("purlin_curved") &&
+          specs.hasRidgeCap !== false &&
+          Math.abs(px) <= ridgeWingLen - 0.02;
+
+        if (isGableRidge) {
+          // Seat ridge screw EPDM washer flush on top of the ridge cap wing (+ridgeCapThickness)
+          finalScrewYOffset = purlinYOffset + 0.075 + peakH + ridgeCapThickness - 0.001;
+          // Ensure even on steep slopes the screw stays strictly inside the 340mm ridge cap wing (max 270mm from apex)
           const absAngle = Math.abs(angle);
-          const ridgeAdj = -0.005 + Math.abs(px) * Math.tan(absAngle) - (Math.abs(px) - 0.2) * Math.sin(absAngle);
-          finalScrewYOffset += Math.max(0.012, ridgeAdj) + 0.02; // Elevated to guarantee visibility above the ridge
+          const projWingDist = (Math.abs(px) + finalScrewYOffset * Math.sin(absAngle)) / Math.max(0.2, Math.cos(absAngle));
+          const maxWingDist = ridgeWingLen - 0.07;
+          if (projWingDist > maxWingDist) {
+            const pullback = projWingDist - maxWingDist;
+            screwLocalX = px < 0 ? pullback : -pullback;
+          }
+        } else if (isCurvedUnderRidge) {
+          finalScrewYOffset = purlinYOffset + 0.075 + peakH + ridgeCapThickness - 0.001;
         }
 
         const roofEffWidthLoc = specs.roofProfile === '6v Profile' ? 0.99 : (specs.roofProfile === '7v Profile' ? 1.188 : 1.0);
         const numSheetsLoc = Math.ceil(l / roofEffWidthLoc - 0.001);
+        const polyColSetLoc = new Set(getPolycarbonateColIndices(numSheetsLoc, l, roofEffWidthLoc));
+
+        // Resolve exact slope keyPrefix & segment index for this purlin so each sheet's PVC caps match its live color
+        const defaultRoofHexLoc = specs.roofColor || '#0089b6';
+        let slopePrefixLoc = 'd1';
+        let segIdxLoc = 0;
+        let segCountLoc = 1;
+        let slopeDistLoc = 0;
+        let slopeTotalLenLoc = 1;
+
+        if (specs.roofType === 'Single Slope') {
+          slopePrefixLoc = 'single';
+          const totH = w * (specs.roofSlope / 100);
+          const rlS = Math.sqrt(w * w + totH * totH) + modelEaveOverhang;
+          slopeTotalLenLoc = rlS;
+          segCountLoc = Math.max(1, Math.ceil(rlS / 6));
+          const fracS = Math.max(0, Math.min(0.9999, (px + w / 2 + modelEaveOverhang) / Math.max(0.1, w + modelEaveOverhang)));
+          slopeDistLoc = fracS * rlS;
+          segIdxLoc = Math.min(segCountLoc - 1, Math.floor(fracS * segCountLoc));
+        } else if (specs.roofType === 'Curved') {
+          slopePrefixLoc = 'curved';
+          const arcApprox = w * 1.1;
+          const totalCurvedSegs = Math.max(1, Math.ceil(arcApprox / 6)) * 2;
+          segCountLoc = totalCurvedSegs;
+          const fracC = Math.max(0, Math.min(0.9999, (px + w / 2) / Math.max(0.1, w)));
+          segIdxLoc = Math.min(totalCurvedSegs - 1, Math.floor(fracC * totalCurvedSegs));
+        } else if (specs.roofType === 'Multi-Sloped Hut') {
+          if (keyStr.includes('steep_-1')) slopePrefixLoc = 'm1';
+          else if (keyStr.includes('shallow_-1') || keyStr === 'purlin_ridge_-1') slopePrefixLoc = 'm2';
+          else if (keyStr.includes('shallow_1') || keyStr === 'purlin_ridge_1') slopePrefixLoc = 'm3';
+          else slopePrefixLoc = 'm4';
+          segIdxLoc = 0;
+        } else {
+          // Hut-shaped (Double Slope): d1 is Left (x < 0, s=0 at eave -> rl at ridge); d2 is Right (x > 0, s=0 at ridge -> rl at eave)
+          const roofHG = (w / 2) * (specs.roofSlope / 100);
+          const rlG = Math.sqrt((w / 2) * (w / 2) + roofHG * roofHG) + modelEaveOverhang;
+          slopeTotalLenLoc = rlG;
+          segCountLoc = Math.max(1, Math.ceil(rlG / 6));
+          if (px < 0) {
+            slopePrefixLoc = 'd1';
+            const fracL = Math.max(0, Math.min(0.9999, (px + w / 2 + modelEaveOverhang) / Math.max(0.1, w / 2 + modelEaveOverhang)));
+            slopeDistLoc = fracL * rlG;
+            segIdxLoc = Math.min(segCountLoc - 1, Math.floor(fracL * segCountLoc));
+          } else {
+            slopePrefixLoc = 'd2';
+            const fracR = Math.max(0, Math.min(0.9999, px / Math.max(0.1, w / 2 + modelEaveOverhang)));
+            slopeDistLoc = fracR * rlG;
+            segIdxLoc = Math.min(segCountLoc - 1, Math.floor(fracR * segCountLoc));
+          }
+        }
 
         const is7v = specs.roofProfile === '7v Profile';
         const is6v = specs.roofProfile === '6v Profile';
 
         for (let i = 0; i < numSheetsLoc; i++) {
           const isLastSheet = i === numSheetsLoc - 1;
-          
           let sheetStart = i * roofEffWidthLoc;
           let sheetW = roofEffWidthLoc;
-          
           if (isLastSheet && numSheetsLoc > 1) {
             sheetStart = (numSheetsLoc - 1) * roofEffWidthLoc;
             sheetW = l - sheetStart;
@@ -4987,45 +9255,91 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
             sheetStart = 0;
           }
 
-          if (is6v || is7v) {
-            const numPeaks = is7v ? 7 : 6;
-            // Peaks are at x_peak = 0.0228 + k * 0.198 in shape coordinates.
-            // In world coordinates: z_peak = sheetStart + sheetW - x_peak (or sheetStart + x_peak if reversed).
-            // Place screws at every second peak (k = 0, 2, 4, 6) for spacing ~0.396m
-            for (let k = 0; k < numPeaks; k += 2) {
-              const x_peak = 0.0228 + k * 0.198;
-              if (x_peak > sheetW) break;
-              const pz = (isLastSheet && numSheetsLoc > 1) ? (sheetStart + x_peak) : (sheetStart + sheetW - x_peak);
-              if (pz < 0 || pz > l) continue;
-
-              ancillaryElements.push(
-                <group key={`${keyStr}_sheet_${i}_screw_${k}`} position={[px, py, pz]} rotation={[0, 0, angle]}>
-                  <mesh receiveShadow position={[0, finalScrewYOffset, 0]}>
-                    <cylinderGeometry args={[r, r, d, 8]} />
-                    {sdMat}
-                  </mesh>
-                </group>
-              );
-            }
+          // Determine live PVC cap material for this specific roof sheet column & purlin row
+          let capHexForSheet = defaultRoofHexLoc;
+          if (isGableRidge || isCurvedUnderRidge) {
+            capHexForSheet = specs.ridgeCapColor || defaultRoofHexLoc;
           } else {
-            // Standard wave profile peaks are at wave peak locations: (k + 0.5) * 0.076.
-            // Place screws at every fourth wave peak for spacing ~0.304m
-            const wavePitch = 0.076;
-            const maxWaves = Math.floor(sheetW / wavePitch);
-            for (let k = 0; k < maxWaves; k += 4) {
-              const x_peak = (k + 0.5) * wavePitch;
-              if (x_peak > sheetW) break;
-              const pz = (isLastSheet && numSheetsLoc > 1) ? (sheetStart + x_peak) : (sheetStart + sheetW - x_peak);
-              if (pz < 0 || pz > l) continue;
+            const isSkylightSheet =
+              specs.hasPolySheets !== false &&
+              polyColSetLoc.has(i) &&
+              (slopePrefixLoc === 'curved' ? true : (segCountLoc >= 3 ? segIdxLoc === Math.floor(segCountLoc / 2) : true));
+            if (isSkylightSheet) {
+              capHexForSheet = '#e2e8f0';
+            } else if (slopePrefixLoc === 'curved') {
+              capHexForSheet = getPanelColor(`curved_sheet_${i}_seg_${segIdxLoc}`, defaultRoofHexLoc, 'roof', specs, panelColors);
+            } else {
+              // Match exact sub-interval index on vent sheets if split
+              let subIdxMatch = 0;
+              if (isVentSheetForSide(i, slopePrefixLoc)) {
+                const { d_vent: sv, ventSpan: vs } = getSlopeVentDistInfo(slopePrefixLoc, slopeTotalLenLoc);
+                const cStart = Math.max(0, sv - vs / 2 + 0.10);
+                const cEnd = Math.min(slopeTotalLenLoc, sv + vs / 2 - 0.10);
+                const segStartVal = (segIdxLoc * slopeTotalLenLoc) / segCountLoc;
+                if (segStartVal < cStart && slopeDistLoc >= cEnd - 0.05) {
+                  subIdxMatch = 1;
+                }
+              }
+              const key0 = `${slopePrefixLoc}_sheet_${i}_seg_${segIdxLoc}_${subIdxMatch}`;
+              const fallbackKey = `${slopePrefixLoc}_sheet_${i}_seg_${segIdxLoc}_0`;
+              const chosenKey = panelColors[key0] ? key0 : fallbackKey;
+              capHexForSheet = getPanelColor(chosenKey, defaultRoofHexLoc, 'roof', specs, panelColors);
+            }
+          }
+          const sheetScrewMats = sdResources.getScrewMats(capHexForSheet);
 
-              ancillaryElements.push(
-                <group key={`${keyStr}_sheet_${i}_screw_${k}`} position={[px, py, pz]} rotation={[0, 0, angle]}>
-                  <mesh receiveShadow position={[0, finalScrewYOffset, 0]}>
-                    <cylinderGeometry args={[r, r, d, 8]} />
-                    {sdMat}
-                  </mesh>
-                </group>
-              );
+          const refSpan = (isLastSheet && numSheetsLoc > 1 && sheetW < roofEffWidthLoc - 0.0005) ? roofEffWidthLoc : sheetW;
+          const hasGableFlashLoc = specs.hasGables !== false;
+          const gableRoofCoverZ = hasGableFlashLoc
+            ? Math.max(0.22, 0.25 - gableOutZShared - gableThickShared + r + 0.015)
+            : 0.02;
+          const hiddenUnderHighGable =
+            hasGableFlashLoc &&
+            specs.roofType === 'Single Slope' &&
+            px >= w / 2 + gableOutZShared - 0.25 - r - 0.015;
+
+          if (!hiddenUnderHighGable) {
+            if (is6v || is7v) {
+              const numPeaks = is7v ? 7 : 6;
+              for (let k = 0; k < numPeaks; k += 2) {
+                const x_peak = 0.022813 + k * 0.198;
+                if (x_peak > refSpan) break;
+                const pz = sheetStart + refSpan - x_peak;
+                if (pz < sheetStart + 0.005 || pz <= gableRoofCoverZ || pz >= l - gableRoofCoverZ) continue;
+
+                ancillaryElements.push(
+                  <group key={`${keyStr}_sheet_${i}_screw_${k}`} position={[px, py, pz]} rotation={[0, 0, angle]}>
+                    <mesh
+                      receiveShadow
+                      position={[screwLocalX, finalScrewYOffset, 0]}
+                      geometry={sdResources.geoY}
+                      material={sheetScrewMats}
+                      dispose={null}
+                    />
+                  </group>
+                );
+              }
+            } else {
+              const wavePitch = 0.076;
+              const maxWaves = Math.floor(refSpan / wavePitch);
+              for (let k = 0; k < maxWaves; k += 4) {
+                const x_peak = (k + 0.5) * wavePitch;
+                if (x_peak > refSpan) break;
+                const pz = sheetStart + refSpan - x_peak;
+                if (pz < sheetStart + 0.005 || pz <= gableRoofCoverZ || pz >= l - gableRoofCoverZ) continue;
+
+                ancillaryElements.push(
+                  <group key={`${keyStr}_sheet_${i}_screw_${k}`} position={[px, py, pz]} rotation={[0, 0, angle]}>
+                    <mesh
+                      receiveShadow
+                      position={[screwLocalX, finalScrewYOffset, 0]}
+                      geometry={sdResources.geoY}
+                      material={sheetScrewMats}
+                      dispose={null}
+                    />
+                  </group>
+                );
+              }
             }
           }
         }
@@ -5202,6 +9516,54 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     }
 
     if (specs.hasGirts !== false) {
+      const girtShutter = getRollingShutterLayout(specs);
+      const girtOpenings = getWallOpeningsLayout(specs);
+
+      // Helper to cut rolling shutter & window openings cleanly out of wall girts,
+      // while keeping the top & bottom boundary girts intact behind louvers (only removing any interior girt between them).
+      const getWallBlockedIntervals = (wall: 'Left' | 'Right' | 'Front' | 'Back', py: number): [number, number][] => {
+        const blocked: [number, number][] = [];
+        if (girtShutter?.wall === wall && py - 0.075 <= girtShutter.gateHeight) {
+          blocked.push([girtShutter.gateStart, girtShutter.gateEnd]);
+        }
+        for (const o of girtOpenings) {
+          if (o.wall !== wall) continue;
+          if (o.type === 'louver') {
+            // Keep top & bottom boundary girts at louver lap lines intact; only remove any intermediate girt strictly inside the bay
+            if (py > o.yMin + 0.22 && py < o.yMax - 0.22) {
+              blocked.push([o.sheetStart, o.sheetStart + o.sheetWidth]);
+            }
+          } else if (py + 0.075 > o.yMin && py - 0.075 < o.yMax) {
+            blocked.push([o.sheetStart, o.sheetStart + o.sheetWidth]);
+          }
+        }
+        return blocked;
+      };
+
+      const subtractIntervals = (minC: number, maxC: number, blocked: [number, number][]): [number, number][] => {
+        if (blocked.length === 0) return [[minC, maxC]];
+        const sorted = blocked
+          .map(([a, b]) => [Math.max(minC, a), Math.min(maxC, b)] as [number, number])
+          .filter(([a, b]) => b > a + 0.005)
+          .sort((a, b) => a[0] - b[0]);
+        const merged: [number, number][] = [];
+        for (const iv of sorted) {
+          if (merged.length === 0 || iv[0] > merged[merged.length - 1][1] + 0.005) {
+            merged.push(iv);
+          } else {
+            merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+          }
+        }
+        const clear: [number, number][] = [];
+        let cur = minC;
+        for (const [b0, b1] of merged) {
+          if (b0 > cur + 0.04) clear.push([cur, b0]);
+          cur = Math.max(cur, b1);
+        }
+        if (maxC > cur + 0.04) clear.push([cur, maxC]);
+        return clear;
+      };
+
       const girtRunsAll = Math.max(Math.ceil(h / girtSpacing), Math.ceil(rightWallH / girtSpacing), Math.ceil(maxFBH / girtSpacing));
       for (let p = 0; p <= girtRunsAll; p++) {
         if (specs.frameType === 'Truss' && p === girtRunsAll) continue;
@@ -5210,15 +9572,21 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         if (py <= h) {
           const isFinalGirtOfLeftWall = p === Math.ceil(h / girtSpacing);
           if (!(specs.frameType === 'Truss' && isFinalGirtOfLeftWall)) {
-            structuralElements.push(
-              <mesh receiveShadow key={`girt_L_${p}`} position={[-w/2 + 0.1, py, l/2]}>
-                <boxGeometry args={[0.2, 0.15, l]} />
-                {girtMaterial}
-              </mesh>
-            );
+            const leftBlocked = getWallBlockedIntervals('Left', py);
+            const leftSegs = subtractIntervals(0, l, leftBlocked);
+            leftSegs.forEach(([s0, s1], segIdx) => {
+              const segLen = s1 - s0;
+              structuralElements.push(
+                <mesh receiveShadow key={`girt_L_${p}_${segIdx}`} position={[-w/2 + 0.1, py, s0 + segLen / 2]}>
+                  <boxGeometry args={[0.2, 0.15, segLen]} />
+                  {girtMaterial}
+                </mesh>
+              );
+            });
             for (let i = 0; i < numFrames; i++) {
                let z = (i / (numFrames - 1)) * l;
                if (i === 0) z = 0.35; else if (i === numFrames - 1) z = l - 0.35;
+               if (leftBlocked.some(([b0, b1]) => z >= b0 && z <= b1)) continue;
                structuralElements.push(
                  <group key={`girt_cleat_L_grp_${p}_${i}`} position={[-w/2 + 0.22, py, z]}>
                    <mesh receiveShadow>
@@ -5241,15 +9609,21 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
         if (py <= rightWallH) {
           const isFinalGirtOfRightWall = p === Math.ceil(rightWallH / girtSpacing);
           if (!(specs.frameType === 'Truss' && isFinalGirtOfRightWall)) {
-            structuralElements.push(
-              <mesh receiveShadow key={`girt_R_${p}`} position={[w/2 - 0.1, py, l/2]}>
-                <boxGeometry args={[0.2, 0.15, l]} />
-                {girtMaterial}
-              </mesh>
-            );
+            const rightBlocked = getWallBlockedIntervals('Right', py);
+            const rightSegs = subtractIntervals(0, l, rightBlocked);
+            rightSegs.forEach(([s0, s1], segIdx) => {
+              const segLen = s1 - s0;
+              structuralElements.push(
+                <mesh receiveShadow key={`girt_R_${p}_${segIdx}`} position={[w/2 - 0.1, py, s0 + segLen / 2]}>
+                  <boxGeometry args={[0.2, 0.15, segLen]} />
+                  {girtMaterial}
+                </mesh>
+              );
+            });
             for (let i = 0; i < numFrames; i++) {
                let z = (i / (numFrames - 1)) * l;
                if (i === 0) z = 0.35; else if (i === numFrames - 1) z = l - 0.35;
+               if (rightBlocked.some(([b0, b1]) => z >= b0 && z <= b1)) continue;
                structuralElements.push(
                  <group key={`girt_cleat_R_grp_${p}_${i}`} position={[w/2 - 0.22, py, z]}>
                    <mesh receiveShadow>
@@ -5274,50 +9648,23 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
           if (endwallBounds) {
             const rxLeftFront = endwallBounds.left;
             const rxRightFront = endwallBounds.right;
-            const fw = rxRightFront - rxLeftFront;
-            const fcx = (rxLeftFront + rxRightFront) / 2;
-            
-            const gateH = Math.min(3, h * 0.8);
-            if (specs.hasProfileGate !== false && py <= gateH) {
-                const gateW = Math.min(4, w * 0.6);
-                const gateStartX = -gateW / 2;
-                const gateEndX = gateW / 2;
-                
-                if (rxLeftFront < gateStartX) {
-                    const leftFw = gateStartX - rxLeftFront;
-                    const leftFcx = rxLeftFront + leftFw / 2;
-                    structuralElements.push(
-                      <mesh receiveShadow key={`girt_F_${p}_L`} position={[leftFcx, py, 0.1]}>
-                        <boxGeometry args={[leftFw, 0.15, 0.2]} />
-                        {girtMaterial}
-                      </mesh>
-                    );
-                }
-                if (gateEndX < rxRightFront) {
-                    const rightFw = rxRightFront - gateEndX;
-                    const rightFcx = gateEndX + rightFw / 2;
-                    structuralElements.push(
-                      <mesh receiveShadow key={`girt_F_${p}_R`} position={[rightFcx, py, 0.1]}>
-                        <boxGeometry args={[rightFw, 0.15, 0.2]} />
-                        {girtMaterial}
-                      </mesh>
-                    );
-                }
-            } else {
+
+            const pushEndwallGirt = (wall: 'Front' | 'Back', wallTag: 'F' | 'B', zPos: number) => {
+              const blocked = getWallBlockedIntervals(wall, py);
+              const segs = subtractIntervals(rxLeftFront, rxRightFront, blocked);
+              segs.forEach(([s0, s1], segIdx) => {
+                const segW = s1 - s0;
                 structuralElements.push(
-                  <mesh receiveShadow key={`girt_F_${p}`} position={[fcx, py, 0.1]}>
-                    <boxGeometry args={[fw, 0.15, 0.2]} />
+                  <mesh receiveShadow key={`girt_${wallTag}_${p}_${segIdx}`} position={[s0 + segW / 2, py, zPos]}>
+                    <boxGeometry args={[segW, 0.15, 0.2]} />
                     {girtMaterial}
                   </mesh>
                 );
-            }
+              });
+            };
 
-            structuralElements.push(
-              <mesh receiveShadow key={`girt_B_${p}`} position={[fcx, py, l - 0.1]}>
-                <boxGeometry args={[fw, 0.15, 0.2]} />
-                {girtMaterial}
-              </mesh>
-            );
+            pushEndwallGirt('Front', 'F', 0.1);
+            pushEndwallGirt('Back', 'B', l - 0.1);
           }
         }
       }
@@ -5325,9 +9672,25 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
   }
 
   if (specs.hasSDScrews !== false && (specs.hasWalls !== false || specs.hasRoof !== false)) {
-    const { geoX: sdGeoX, geoZ: sdGeoZ, mat: sdSharedMat, d } = sdResources;
-    const sdPositionsX: [number, number, number][] = [];
-    const sdPositionsZ: [number, number, number][] = [];
+    const { geoLeft, geoRight, geoFront, geoBack } = sdResources;
+    // Group wall SD screws by wall side + resolved sheet hex color so threaded shanks point strictly inward into wall girts
+    const sdPosLeftByColor = new Map<string, [number, number, number][]>();
+    const sdPosRightByColor = new Map<string, [number, number, number][]>();
+    const sdPosFrontByColor = new Map<string, [number, number, number][]>();
+    const sdPosBackByColor = new Map<string, [number, number, number][]>();
+    const pushColoredScrew = (
+      map: Map<string, [number, number, number][]>,
+      hex: string,
+      pos: [number, number, number]
+    ) => {
+      const norm = normalizeHexColor(hex);
+      let arr = map.get(norm);
+      if (!arr) {
+        arr = [];
+        map.set(norm, arr);
+      }
+      arr.push(pos);
+    };
 
     const girtSpacing = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
     let rightWallH = h;
@@ -5346,27 +9709,60 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
     // Walls
     if (specs.hasWalls !== false) {
       const girtRunsAll = Math.max(Math.ceil(h / girtSpacing), Math.ceil(rightWallH / girtSpacing), Math.ceil(maxFBH / girtSpacing));
+      const screwOpenings = getWallOpeningsLayout(specs);
+      const isInOpening = (wall: 'Left' | 'Right' | 'Front' | 'Back', coord: number, pyVal: number) =>
+        screwOpenings.some(
+          (o) =>
+            o.wall === wall &&
+            coord >= o.sheetStart - 0.01 &&
+            coord <= o.sheetStart + o.sheetWidth + 0.01 &&
+            pyVal >= o.yMin - 0.04 &&
+            pyVal <= o.yMax + 0.04
+        );
+
+      const eaveWallTopS = getWallTopY(-w / 2);
+      const maxWallTopS = Math.max(eaveWallTopS, getWallTopY(0), getWallTopY(w / 2));
+      const uniformBotHS = getUniformBottomWallHeight(h, maxWallTopS, 6.0, girtSpacing, specs.frameType === 'Truss');
+      const defaultWallHexS = specs.wallColor || '#0089b6';
+      const resolveWallScrewColor = (
+        sideCode: 'l' | 'r' | 'f' | 'b',
+        sheetIdx: number,
+        pyVal: number,
+        colTopH: number
+      ) => {
+        const segs = getWallColumnVerticalSegments(colTopH, uniformBotHS, 6.0, girtSpacing);
+        // Prefer the upper overlapping sheet when a girt sits right on a horizontal lap seam
+        let segIdx = 0;
+        for (let s = segs.length - 1; s >= 0; s--) {
+          if (pyVal >= segs[s].yMin - 0.055 && pyVal <= segs[s].yMax + 0.055) {
+            segIdx = s;
+            break;
+          }
+        }
+        return getPanelColor(`wall_${sideCode}_${sheetIdx}_${segIdx}`, defaultWallHexS, 'wall', specs, panelColors);
+      };
       
       for (let p = 0; p <= girtRunsAll; p++) {
         if (specs.frameType === 'Truss' && p === girtRunsAll) continue;
         const py = p === 0 ? 0.05 : p * girtSpacing;
         
-        // Left & Right Walls
-        const isLeftGate = specs.hasProfileGate !== false && specs.profileGatePosition === 'Left';
-        const isRightGate = specs.hasProfileGate !== false && specs.profileGatePosition === 'Right';
-        const isFrontGate = specs.hasProfileGate !== false && (!specs.profileGatePosition || specs.profileGatePosition === 'Front');
-        const isBackGate = specs.hasProfileGate !== false && specs.profileGatePosition === 'Back';
-        const gateWL = Math.min(4, l * 0.6);
-        const gateW = Math.min(4, w * 0.6);
-        const gateH = Math.min(3, h * 0.8);
+        // Left & Right Walls Rolling Shutter bounds
+        const screwShutter = getRollingShutterLayout(specs);
+        const isLeftGate = screwShutter?.wall === 'Left';
+        const isRightGate = screwShutter?.wall === 'Right';
+        const isFrontGate = screwShutter?.wall === 'Front';
+        const isBackGate = screwShutter?.wall === 'Back';
+        const gateStartCoord = screwShutter ? screwShutter.gateStart : 0;
+        const gateEndCoord = screwShutter ? screwShutter.gateEnd : 0;
+        const gateH = screwShutter ? screwShutter.gateHeight : Math.min(3, h * 0.8);
         
-        // Left & Right Walls Peak-aligned z coordinates
+        // Left & Right Walls Valley-centered z coordinates
         const is7vWall = specs.wallProfile === '7v Profile';
         const is6vWall = specs.wallProfile === '6v Profile';
         const wallEffWidth = is6vWall ? 0.99 : (is7vWall ? 1.188 : 1.0);
         const numZSheets = Math.ceil(l / wallEffWidth - 0.001);
 
-        const wallZPZValues: number[] = [];
+        const wallZPZEntries: { pz: number; sheetIdx: number }[] = [];
         for (let i = 0; i < numZSheets; i++) {
           const isLastSheet = i === numZSheets - 1;
           let sheetStart = i * wallEffWidth;
@@ -5389,56 +9785,67 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
 
           if (is6vWall || is7vWall) {
             const numPeaks = is7vWall ? 7 : 6;
-            // Valleys/pitch centers are located halfway between consecutive peaks
-            // x_valley = x_peak + pitch/2 = 0.0228 + k * 0.198 + 0.099
             for (let k = 0; k < numPeaks - 1; k += 2) {
-              const x_valley = 0.0228 + k * 0.198 + 0.099;
+              const x_valley = 0.022813 + k * 0.198 + 0.099;
               if (x_valley > sheetW) break;
               const pz = sheetStart + sheetW - x_valley;
               if (pz >= 0 && pz <= l) {
-                wallZPZValues.push(pz);
+                wallZPZEntries.push({ pz, sheetIdx: i });
               }
             }
           } else {
             const wavePitch = 0.076;
             const maxWaves = Math.floor(sheetW / wavePitch);
-            // Valleys for standard corrugated sheet are at (k + 1.5) * wavePitch
             for (let k = 0; k < maxWaves; k += 4) {
               const x_valley = (k + 1.5) * wavePitch;
               if (x_valley > sheetW) break;
               const pz = sheetStart + sheetW - x_valley;
               if (pz >= 0 && pz <= l) {
-                wallZPZValues.push(pz);
+                wallZPZEntries.push({ pz, sheetIdx: i });
               }
             }
           }
         }
 
-        const wallOffset = 0.01 + d / 2;
+        // Seat EPDM washer flush on wall valley pan (y=0 of threaded SD screw sits at wall cladding outer face 0.01m)
+        const wallOffset = 0.011;
+        const leftWallTopS = getWallTopY(-w / 2);
+        const rightWallTopS = getWallTopY(w / 2);
+        const hasGableFlashW = specs.hasRoof !== false && specs.hasGables !== false;
+        const hasCornerFlashW = hasGableFlashW && specs.hasCornerFlashing !== false;
+        const cornerCoverW = 0.225; // Conceal wall fasteners cleanly behind 200mm corner flashing wings
+        const gableSkirtCoverW = 0.24; // Conceal wall fasteners behind 250mm gable fascia skirt
 
-        for (const pz of wallZPZValues) {
+        for (const { pz, sheetIdx } of wallZPZEntries) {
+          // Conceal wall fasteners falling inside vertical corner flashing sections
+          if (hasCornerFlashW && (pz <= cornerCoverW || pz >= l - cornerCoverW)) continue;
+
           if (py <= h) {
             const isFinalGirtOfLeftWall = p === Math.ceil(h / girtSpacing);
             if (!(specs.frameType === 'Truss' && isFinalGirtOfLeftWall)) {
-              const inLeftGate = isLeftGate && py <= gateH && pz >= l/2 - gateWL/2 && pz <= l/2 + gateWL/2;
-              if (!inLeftGate) {
-                sdPositionsX.push([-w/2 - wallOffset, py, pz]);
+              const inLeftGate = isLeftGate && py <= gateH && pz >= gateStartCoord && pz <= gateEndCoord;
+              if (!inLeftGate && !isInOpening('Left', pz, py)) {
+                const colL = resolveWallScrewColor('l', sheetIdx, py, leftWallTopS);
+                pushColoredScrew(sdPosLeftByColor, colL, [-w/2 - wallOffset, py, pz]);
               }
             }
           }
           if (py <= rightWallH) {
             const isFinalGirtOfRightWall = p === Math.ceil(rightWallH / girtSpacing);
-            if (!(specs.frameType === 'Truss' && isFinalGirtOfRightWall)) {
-              const inRightGate = isRightGate && py <= gateH && pz >= l/2 - gateWL/2 && pz <= l/2 + gateWL/2;
-              if (!inRightGate) {
-                sdPositionsX.push([w/2 + wallOffset, py, pz]);
+            const underSingleSlopeHighGable =
+              hasGableFlashW && specs.roofType === 'Single Slope' && py >= rightWallTopS - gableSkirtCoverW;
+            if (!(specs.frameType === 'Truss' && isFinalGirtOfRightWall) && !underSingleSlopeHighGable) {
+              const inRightGate = isRightGate && py <= gateH && pz >= gateStartCoord && pz <= gateEndCoord;
+              if (!inRightGate && !isInOpening('Right', pz, py)) {
+                const colR = resolveWallScrewColor('r', sheetIdx, py, rightWallTopS);
+                pushColoredScrew(sdPosRightByColor, colR, [w/2 + wallOffset, py, pz]);
               }
             }
           }
         }
         
-        // Front & Back wall peak x values
-        const wallXPXValues: number[] = [];
+        // Front & Back wall valley-centered x values
+        const wallXPXEntries: { px: number; sheetIdx: number }[] = [];
         const numXSheets = Math.ceil(w / wallEffWidth - 0.001);
         for (let i = 0; i < numXSheets; i++) {
           const isLastSheet = i === numXSheets - 1;
@@ -5461,44 +9868,48 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
 
           if (is6vWall || is7vWall) {
             const numPeaks = is7vWall ? 7 : 6;
-            // Valleys/pitch centers are located halfway between consecutive peaks
-            // x_valley = x_peak + pitch/2 = 0.0228 + k * 0.198 + 0.099
             for (let k = 0; k < numPeaks - 1; k += 2) {
-              const x_valley = 0.0228 + k * 0.198 + 0.099;
+              const x_valley = 0.022813 + k * 0.198 + 0.099;
               if (x_valley > sheetW) break;
               const px = sheetStart + sheetW - x_valley;
               if (px >= -w/2 && px <= w/2) {
-                wallXPXValues.push(px);
+                wallXPXEntries.push({ px, sheetIdx: i });
               }
             }
           } else {
             const wavePitch = 0.076;
             const maxWaves = Math.floor(sheetW / wavePitch);
-            // Valleys for standard corrugated sheet are at (k + 1.5) * wavePitch
             for (let k = 0; k < maxWaves; k += 4) {
               const x_valley = (k + 1.5) * wavePitch;
               if (x_valley > sheetW) break;
               const px = sheetStart + sheetW - x_valley;
               if (px >= -w/2 && px <= w/2) {
-                wallXPXValues.push(px);
+                wallXPXEntries.push({ px, sheetIdx: i });
               }
             }
           }
         }
 
         const endwallScrewBounds = getEndwallGirtBounds(py);
-        for (const px of wallXPXValues) {
+        for (const { px, sheetIdx } of wallXPXEntries) {
+          if (hasCornerFlashW && (px <= -w / 2 + cornerCoverW || px >= w / 2 - cornerCoverW)) continue;
+          if (hasGableFlashW && py >= getWallTopY(px) - gableSkirtCoverW) continue;
           if (endwallScrewBounds && px >= endwallScrewBounds.left && px <= endwallScrewBounds.right) {
+            const colX0 = -w / 2 + sheetIdx * wallEffWidth;
+            const colX1 = Math.min(w / 2, colX0 + wallEffWidth);
+            const endTopH = Math.max(getWallTopY(colX0), getWallTopY(colX1));
             // Front Wall Skip
-            const inFrontGate = isFrontGate && py <= gateH && px >= -gateW/2 && px <= gateW/2;
-            if (!inFrontGate) {
-              sdPositionsZ.push([px, py, -wallOffset]);
+            const inFrontGate = isFrontGate && py <= gateH && px >= gateStartCoord && px <= gateEndCoord;
+            if (!inFrontGate && !isInOpening('Front', px, py)) {
+              const colF = resolveWallScrewColor('f', sheetIdx, py, endTopH);
+              pushColoredScrew(sdPosFrontByColor, colF, [px, py, -wallOffset]);
             }
             
             // Back Wall Skip
-            const inBackGate = isBackGate && py <= gateH && px >= -gateW/2 && px <= gateW/2;
-            if (!inBackGate) {
-              sdPositionsZ.push([px, py, l + wallOffset]);
+            const inBackGate = isBackGate && py <= gateH && px >= gateStartCoord && px <= gateEndCoord;
+            if (!inBackGate && !isInOpening('Back', px, py)) {
+              const colB = resolveWallScrewColor('b', sheetIdx, py, endTopH);
+              pushColoredScrew(sdPosBackByColor, colB, [px, py, l + wallOffset]);
             }
           }
         }
@@ -5507,9 +9918,52 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
 
     ancillaryElements.push(
       <group key="sd_screws_group">
-        <SDScrewInstances positions={sdPositionsX} geometry={sdGeoX} material={sdSharedMat} />
-        <SDScrewInstances positions={sdPositionsZ} geometry={sdGeoZ} material={sdSharedMat} />
+        {Array.from(sdPosLeftByColor.entries()).map(([hex, positions]) => (
+          <SDScrewInstances
+            key={`sd_l_${hex}`}
+            positions={positions}
+            geometry={geoLeft}
+            material={sdResources.getScrewMats(hex)}
+          />
+        ))}
+        {Array.from(sdPosRightByColor.entries()).map(([hex, positions]) => (
+          <SDScrewInstances
+            key={`sd_r_${hex}`}
+            positions={positions}
+            geometry={geoRight}
+            material={sdResources.getScrewMats(hex)}
+          />
+        ))}
+        {Array.from(sdPosFrontByColor.entries()).map(([hex, positions]) => (
+          <SDScrewInstances
+            key={`sd_f_${hex}`}
+            positions={positions}
+            geometry={geoFront}
+            material={sdResources.getScrewMats(hex)}
+          />
+        ))}
+        {Array.from(sdPosBackByColor.entries()).map(([hex, positions]) => (
+          <SDScrewInstances
+            key={`sd_b_${hex}`}
+            positions={positions}
+            geometry={geoBack}
+            material={sdResources.getScrewMats(hex)}
+          />
+        ))}
       </group>
+    );
+  }
+
+  if (specs.irregularBoundary?.enabled && specs.irregularBoundary.vertices.length >= 3) {
+    return (
+      <IrregularShed3D
+        specs={specs}
+        framingOnly={framingOnly}
+        panelColors={panelColors}
+        weatherType={weatherType}
+        onSelectProduct={onSelectProduct}
+        dimensionUnit={dimensionUnit}
+      />
     );
   }
 
@@ -5520,7 +9974,25 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       {(() => {
         const fDepth = Math.max(0.6, Math.round(h * 0.2 * 10) / 10) + 0.3;
         return (
-          <group position={[0, -0.05, l / 2]}>
+          <group
+            position={[0, -0.05, l / 2]}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectProduct?.({
+                id: 'foundation_pedestals',
+                title: 'RCC Isolated Pedestals & Footings',
+                category: 'Structure',
+                subtitle: 'Subsurface Column Anchor Foundations',
+                specsList: [
+                  { label: 'Foundation Depth', value: fmtLen3D(fDepth) },
+                  { label: 'Pedestal Section', value: '600 mm × 600 mm RCC' },
+                  { label: 'Footing Pad', value: '1200 mm × 1200 mm × 300 mm M25 Concrete' },
+                  { label: 'Base Plate', value: specs.basePlateProfile || '12 × 300 × 300 mm' },
+                  { label: 'Anchor Bolts', value: specs.nutBoltProfile || '21 × 125 mm High-Strength Bolts' },
+                ],
+              });
+            }}
+          >
             
             {specs.hasPrimarySteel !== false && (
               <group position={[0, 0, -l / 2]}>
@@ -5567,7 +10039,9 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
             )}
           </group>
         );
-      })()}\n\n      {/* Wall Sheets */}
+      })()}
+
+      {/* Wall Sheets */}
 
       {!framingOnly && renderWallSheets()}
 
@@ -5575,10 +10049,2689 @@ function Building3DModel({ specs, panelColors, setPanelColors, framingOnly = fal
       {!framingOnly && specs.hasRoof !== false && roofPanels}
       
       {/* Structural Elements */}
-      {structuralElements}
+      <group
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectProduct?.({
+            id: 'structural_steel_frame',
+            title: `${specs.frameType} Structural Steel Frame`,
+            category: 'Structure',
+            subtitle: `${numFrames} Portal Frames @ ${fmtLen3D(baySpacing)} Bay Spacing`,
+            specsList: [
+              { label: 'Frame System', value: `${specs.frameType} (${specs.roofType})` },
+              { label: 'Columns Profile', value: specs.columnProfile || '2 × 72 × 72 × 6000mm - 27kg' },
+              { label: 'Rafters / Chords', value: specs.rafterProfile || '2 × 48 × 96 × 6000mm - 27kg' },
+              { label: 'Roof Purlins', value: specs.purlinProfile || '2 × 38 × 38 × 6000mm - 14kg' },
+              { label: 'Wall Girts', value: specs.girtProfile || '2 × 38 × 38 × 6000mm - 14kg' },
+              { label: 'Base Plates', value: specs.basePlateProfile || '12 × 300 × 300mm - 8.5kg' },
+              { label: 'Finish', value: 'Red Oxide Anti-Corrosive Primer + Enamel Coat' },
+            ],
+          });
+        }}
+      >
+        {structuralElements}
+      </group>
 
       {/* Ancillary Elements */}
       {!framingOnly && ancillaryElements}
+    </group>
+  );
+}
+
+function clipPolygonHalfPlane(
+  poly: { x: number; y: number }[],
+  keepLeft: boolean
+): { x: number; y: number }[] {
+  if (poly.length < 3) return [];
+  const inside = (p: { x: number; y: number }) => (keepLeft ? p.x <= 1e-6 : p.x >= -1e-6);
+  const out: { x: number; y: number }[] = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const aIn = inside(a);
+    const bIn = inside(b);
+    if (aIn) out.push(a);
+    if (aIn !== bIn) {
+      const t = (0 - a.x) / (b.x - a.x || 1e-9);
+      out.push({ x: 0, y: a.y + t * (b.y - a.y) });
+    }
+  }
+  // Remove consecutive duplicate vertices
+  return out.filter((p, idx) => {
+    const prev = out[(idx - 1 + out.length) % out.length];
+    return Math.hypot(p.x - prev.x, p.y - prev.y) > 1e-4;
+  });
+}
+
+function IrregularCorrugatedWallSheet({
+  wSub,
+  yMin,
+  yMax,
+  getTopYAtLocalX,
+  profileType,
+  xOffset,
+  colorHex,
+  hasInsulation,
+  panelKey,
+  onClick,
+}: {
+  wSub: number;
+  yMin: number;
+  yMax: number;
+  getTopYAtLocalX: (localX: number) => number;
+  profileType: string;
+  xOffset: number;
+  colorHex: string;
+  hasInsulation: boolean;
+  panelKey: string;
+  onClick: (e: any) => void;
+}) {
+  const resources = useCanvas3DResources();
+
+  // Sample top profile across the column width (including midpoint & ridge crossings) to find true max height
+  const sampledMaxTop = useMemo(() => {
+    let m = -Infinity;
+    const samples = 8;
+    for (let i = 0; i <= samples; i++) {
+      const lx = (i / samples) * wSub;
+      m = Math.max(m, Math.min(yMax, getTopYAtLocalX(lx)));
+    }
+    return m;
+  }, [wSub, yMax, getTopYAtLocalX]);
+
+  const hMax = Math.max(0.02, sampledMaxTop - yMin);
+
+  const geometry = useMemo(() => {
+    const shape = createWallTrapezoidalShapeOffset(wSub, profileType, xOffset, true, false);
+    const geom = new THREE.ExtrudeGeometry(shape, { depth: hMax, bevelEnabled: false });
+    const posAttr = geom.attributes.position;
+    let deformed = false;
+    for (let k = 0; k < posAttr.count; k++) {
+      const vx = posAttr.getX(k);
+      const vz = posAttr.getZ(k);
+      if (vz > hMax * 0.5) {
+        const clampedX = Math.max(0, Math.min(wSub, vx));
+        const targetY = Math.min(yMax, getTopYAtLocalX(clampedX));
+        const newZ = Math.max(0.005, targetY - yMin);
+        if (Math.abs(newZ - vz) > 0.001) {
+          posAttr.setZ(k, newZ);
+          deformed = true;
+        }
+      }
+    }
+    if (deformed) {
+      posAttr.needsUpdate = true;
+      geom.computeVertexNormals();
+      geom.computeBoundingBox();
+      geom.computeBoundingSphere();
+    }
+    // Exterior (+Z after rotateX(-PI/2)) gets chosen wall color (group 0); interior (-Z) gets RAL 7035 backer (group 1)
+    applyDualFinishGroups(geom, 1);
+    return geom;
+  }, [wSub, profileType, xOffset, hMax, yMin, yMax, getTopYAtLocalX]);
+
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
+  const insulationGeo = useMemo(() => {
+    if (!hasInsulation) return null;
+    const s = new THREE.Shape();
+    s.moveTo(0, 0);
+    s.lineTo(wSub, 0);
+    const steps = 8;
+    for (let i = steps; i >= 0; i--) {
+      const lx = (i / steps) * wSub;
+      const topH = Math.max(0.01, Math.min(yMax, getTopYAtLocalX(lx)) - yMin);
+      s.lineTo(lx, topH);
+    }
+    s.closePath();
+    return new THREE.ShapeGeometry(s);
+  }, [hasInsulation, wSub, yMin, yMax, getTopYAtLocalX]);
+
+  useEffect(() => {
+    return () => {
+      insulationGeo?.dispose();
+    };
+  }, [insulationGeo]);
+
+  const dualMats = useMemo(() => resources.getDualSheetMaterials(colorHex), [resources, colorHex]);
+
+  return (
+    <group key={panelKey} position={[0, yMin, 0]}>
+      <mesh
+        receiveShadow
+        castShadow
+        rotation={[-Math.PI / 2, 0, 0]}
+        geometry={geometry}
+        material={dualMats}
+        dispose={null}
+        onClick={onClick}
+      />
+      {hasInsulation && insulationGeo && (
+        <mesh
+          position={[0, 0, -0.006]}
+          rotation={[0, Math.PI, 0]}
+          scale={[-1, 1, 1]}
+          geometry={insulationGeo}
+          material={resources.bubbleMat}
+          dispose={null}
+          onClick={onClick}
+        />
+      )}
+    </group>
+  );
+}
+
+function IrregularRidgeCap({
+  zStart,
+  zLen,
+  apexY,
+  angle,
+  peakHeight,
+  colorHex,
+  hasSDScrews = true,
+  hasSDCaps = true,
+}: {
+  zStart: number;
+  zLen: number;
+  apexY: number;
+  angle: number;
+  peakHeight: number;
+  colorHex: string;
+  hasSDScrews?: boolean;
+  hasSDCaps?: boolean;
+}) {
+  const resources = useCanvas3DResources();
+  const { geom, screwPositions, screwRotations } = useMemo(() => {
+    const ridgeThick = 0.012;
+    const ridgeWingLen = 0.34;
+    const ridgeLipDrop = 0.014;
+    const dTop = peakHeight;
+    const dOuter = dTop + ridgeThick;
+
+    const nLx = -Math.sin(angle);
+    const nLy = Math.cos(angle);
+    const nRx = Math.sin(angle);
+    const nRy = Math.cos(angle);
+    const det = nLx * nRy - nLy * nRx;
+
+    const solveApex = (dist: number) => {
+      if (Math.abs(det) < 1e-5) return { x: 0, y: dist };
+      return {
+        x: (dist * nRy - dist * nLy) / det,
+        y: (nLx * dist - nRx * dist) / det,
+      };
+    };
+
+    const inA = solveApex(dTop);
+    const outA = solveApex(dOuter);
+    const dirLx = -Math.cos(angle);
+    const dirLy = -Math.sin(angle);
+    const dirRx = Math.cos(angle);
+    const dirRy = -Math.sin(angle);
+
+    const inL = { x: inA.x + ridgeWingLen * dirLx, y: inA.y + ridgeWingLen * dirLy };
+    const inR = { x: inA.x + ridgeWingLen * dirRx, y: inA.y + ridgeWingLen * dirRy };
+    const outL = { x: inL.x + nLx * ridgeThick, y: inL.y + nLy * ridgeThick };
+    const outR = { x: inR.x + nRx * ridgeThick, y: inR.y + nRy * ridgeThick };
+    const lipInL = { x: inL.x - nLx * ridgeLipDrop, y: inL.y - nLy * ridgeLipDrop };
+    const lipOutL = { x: lipInL.x + dirLx * ridgeThick, y: lipInL.y + dirLy * ridgeThick };
+    const lipInR = { x: inR.x - nRx * ridgeLipDrop, y: inR.y - nRy * ridgeLipDrop };
+    const lipOutR = { x: lipInR.x + dirRx * ridgeThick, y: lipInR.y + dirRy * ridgeThick };
+
+    const shape = new THREE.Shape();
+    shape.moveTo(lipInL.x, lipInL.y);
+    shape.lineTo(inL.x, inL.y);
+    shape.lineTo(inA.x, inA.y);
+    shape.lineTo(inR.x, inR.y);
+    shape.lineTo(lipInR.x, lipInR.y);
+    shape.lineTo(lipOutR.x, lipOutR.y);
+    shape.lineTo(outR.x, outR.y);
+    shape.lineTo(outA.x, outA.y);
+    shape.lineTo(outL.x, outL.y);
+    shape.lineTo(lipOutL.x, lipOutL.y);
+    shape.closePath();
+
+    const g = new THREE.ExtrudeGeometry(shape, { depth: zLen, bevelEnabled: false });
+    g.computeVertexNormals();
+    applyDualFinishGroups(g, -1);
+
+    // Crest-spaced color-matched SD screws along both ridge cap wings
+    const sPos: [number, number, number][] = [];
+    const sRot: [number, number, number][] = [];
+    if (hasSDScrews && zLen > 0.35) {
+      const wingDist = ridgeWingLen - 0.08;
+      const sxL = outA.x + wingDist * dirLx;
+      const syL = outA.y + wingDist * dirLy;
+      const sxR = outA.x + wingDist * dirRx;
+      const syR = outA.y + wingDist * dirRy;
+      for (let pz = 0.16; pz <= zLen - 0.16; pz += 0.396) {
+        sPos.push([sxL, syL, pz], [sxR, syR, pz]);
+        sRot.push([0, 0, angle], [0, 0, -angle]);
+      }
+    }
+    return { geom: g, screwPositions: sPos, screwRotations: sRot };
+  }, [zLen, angle, peakHeight, hasSDScrews]);
+
+  const ridgeMat = useMemo(() => resources.getDualSheetMaterials(colorHex), [resources, colorHex]);
+  const screwGeo = useMemo(() => resources.getSDScrewGeo(hasSDCaps), [resources, hasSDCaps]);
+  const screwMat = useMemo(() => resources.getSDScrewMaterials(hasSDCaps, colorHex), [resources, hasSDCaps, colorHex]);
+
+  useEffect(() => {
+    return () => {
+      geom.dispose();
+    };
+  }, [geom]);
+
+  return (
+    <group position={[0, apexY, zStart]}>
+      <mesh geometry={geom} material={ridgeMat} castShadow receiveShadow dispose={null} />
+      {hasSDScrews && screwPositions.length > 0 && (
+        <SDScrewInstances
+          positions={screwPositions}
+          rotations={screwRotations}
+          geometry={screwGeo}
+          material={screwMat}
+        />
+      )}
+    </group>
+  );
+}
+
+function IrregularCorrugatedRoofStrip({
+  z0,
+  z1,
+  zPhaseOffset = 0,
+  xStart0,
+  xEnd0,
+  xStart1,
+  xEnd1,
+  roofProfile,
+  roofType,
+  roofSlope,
+  eaveHeight,
+  buildingWidth,
+  purlinOffset,
+  colorHex,
+  isSkylight,
+  hasInsulation,
+  isSnow,
+  onClick,
+}: {
+  z0: number;
+  z1: number;
+  zPhaseOffset?: number;
+  xStart0: number;
+  xEnd0: number;
+  xStart1: number;
+  xEnd1: number;
+  roofProfile: string;
+  roofType: string;
+  roofSlope: number;
+  eaveHeight: number;
+  buildingWidth: number;
+  purlinOffset: number;
+  colorHex: string;
+  isSkylight: boolean;
+  hasInsulation: boolean;
+  isSnow: boolean;
+  onClick: (e: any) => void;
+}) {
+  const resources = useCanvas3DResources();
+  const wStrip = Math.max(0.02, z1 - z0);
+  const maxRunX = Math.max(0.05, Math.abs(xEnd0 - xStart0), Math.abs(xEnd1 - xStart1));
+  const stepsAlongSlope = roofType === 'Curved' ? 18 : 1;
+
+  const evalSurf = useCallback(
+    (wx: number) => {
+      const slope = roofSlope / 100;
+      const panelYOff = purlinOffset + 0.075;
+      if (roofType === 'Single Slope') {
+        const angle = Math.atan(slope);
+        const y = eaveHeight + (wx + buildingWidth / 2) * slope + panelYOff / Math.max(0.25, Math.cos(angle));
+        return { y, nx: -Math.sin(angle), ny: Math.cos(angle) };
+      }
+      if (roofType === 'Curved') {
+        const roofH = (buildingWidth / 2) * slope * 1.5;
+        const t = Math.max(-0.1, Math.min(1.1, wx / Math.max(0.5, buildingWidth) + 0.5));
+        const yArc = eaveHeight + 4 * roofH * (t - t * t);
+        const dyDx = (4 * roofH / Math.max(0.5, buildingWidth)) * (1 - 2 * t);
+        const theta = Math.atan(dyDx);
+        return {
+          y: yArc + panelYOff / Math.max(0.25, Math.cos(theta)),
+          nx: -Math.sin(theta),
+          ny: Math.cos(theta),
+        };
+      }
+      const angle = Math.atan(slope);
+      const y = eaveHeight + Math.max(0, buildingWidth / 2 - Math.abs(wx)) * slope + panelYOff / Math.max(0.25, Math.cos(angle));
+      const sign = wx < 0 ? -1 : 1;
+      return { y, nx: sign * Math.sin(angle), ny: Math.cos(angle) };
+    },
+    [roofType, roofSlope, eaveHeight, buildingWidth, purlinOffset]
+  );
+
+  const { roofGeo, insulGeo, snowGeo } = useMemo(() => {
+    const shape = createWallTrapezoidalShapeOffset(wStrip, roofProfile, zPhaseOffset, false, false);
+    const geom = new THREE.ExtrudeGeometry(shape, {
+      depth: maxRunX,
+      steps: stepsAlongSlope,
+      bevelEnabled: false,
+    });
+    const pos = geom.attributes.position;
+    for (let k = 0; k < pos.count; k++) {
+      // shape X in [0, wStrip] maps to world Z in [z0, z1]
+      // shape Y is rib elevation (0..~0.03m) along surface normal
+      // extrude Z in [0, maxRunX] maps to sFrac in [0, 1] along slope X from xStart to xEnd
+      const sx = pos.getX(k);
+      const ribY = pos.getY(k);
+      const sz = pos.getZ(k);
+      const zFrac = Math.max(0, Math.min(1, sx / Math.max(0.001, wStrip)));
+      const sFrac = Math.max(0, Math.min(1, sz / Math.max(0.001, maxRunX)));
+      const wz = z0 + zFrac * (z1 - z0);
+      const xA = xStart0 + zFrac * (xStart1 - xStart0);
+      const xB = xEnd0 + zFrac * (xEnd1 - xEnd0);
+      const wx = xA + sFrac * (xB - xA);
+      const surf = evalSurf(wx);
+      pos.setXYZ(k, wx + surf.nx * ribY, surf.y + surf.ny * ribY, wz);
+    }
+    // Mapping (sx -> +Z, ribY -> +N, sz -> +X) has determinant -1, so flip every triangle winding
+    // to restore outward-facing front faces (top -> exterior paint, underside -> RAL 7035 backer).
+    if (geom.index) {
+      const idx = geom.index;
+      for (let t = 0; t < idx.count; t += 3) {
+        const b = idx.getX(t + 1);
+        idx.setX(t + 1, idx.getX(t + 2));
+        idx.setX(t + 2, b);
+      }
+      idx.needsUpdate = true;
+    } else {
+      const uv = geom.attributes.uv;
+      for (let t = 0; t < pos.count; t += 3) {
+        const x1 = pos.getX(t + 1);
+        const y1 = pos.getY(t + 1);
+        const z1p = pos.getZ(t + 1);
+        pos.setXYZ(t + 1, pos.getX(t + 2), pos.getY(t + 2), pos.getZ(t + 2));
+        pos.setXYZ(t + 2, x1, y1, z1p);
+        if (uv) {
+          const u1 = uv.getX(t + 1);
+          const v1 = uv.getY(t + 1);
+          uv.setXY(t + 1, uv.getX(t + 2), uv.getY(t + 2));
+          uv.setXY(t + 2, u1, v1);
+        }
+      }
+      pos.needsUpdate = true;
+      if (uv) uv.needsUpdate = true;
+    }
+    geom.computeVertexNormals();
+    geom.computeBoundingBox();
+    geom.computeBoundingSphere();
+    applyDualFinishGroups(geom, -1);
+
+    const makeFlatLayer = (normalOffset: number) => {
+      const segs = stepsAlongSlope;
+      const vertsArr: number[] = [];
+      const uvsArr: number[] = [];
+      const idxArr: number[] = [];
+      for (let i = 0; i <= segs; i++) {
+        const sFrac = i / segs;
+        const wx0 = xStart0 + sFrac * (xEnd0 - xStart0);
+        const wx1 = xStart1 + sFrac * (xEnd1 - xStart1);
+        const s0 = evalSurf(wx0);
+        const s1 = evalSurf(wx1);
+        vertsArr.push(
+          wx0 + s0.nx * normalOffset, s0.y + s0.ny * normalOffset, z0,
+          wx1 + s1.nx * normalOffset, s1.y + s1.ny * normalOffset, z1
+        );
+        uvsArr.push(sFrac * maxRunX, 0, sFrac * maxRunX, wStrip);
+        if (i < segs) {
+          const base = i * 2;
+          idxArr.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(vertsArr, 3));
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(uvsArr, 2));
+      g.setIndex(idxArr);
+      g.computeVertexNormals();
+      return g;
+    };
+
+    const iGeo = hasInsulation && !isSkylight ? makeFlatLayer(-0.012) : null;
+    const sGeo = isSnow && !isSkylight ? makeFlatLayer(0.036) : null;
+    return { roofGeo: geom, insulGeo: iGeo, snowGeo: sGeo };
+  }, [z0, z1, zPhaseOffset, xStart0, xEnd0, xStart1, xEnd1, wStrip, maxRunX, stepsAlongSlope, roofProfile, evalSurf, hasInsulation, isSkylight, isSnow]);
+
+  useEffect(() => {
+    return () => {
+      roofGeo.dispose();
+      insulGeo?.dispose();
+      snowGeo?.dispose();
+    };
+  }, [roofGeo, insulGeo, snowGeo]);
+
+  const material = useMemo(
+    () => (isSkylight ? resources.polycarbonateMat : resources.getDualSheetMaterials(colorHex)),
+    [resources, isSkylight, colorHex]
+  );
+
+  return (
+    <group>
+      <mesh
+        geometry={roofGeo}
+        material={material}
+        castShadow={!isSkylight}
+        receiveShadow
+        dispose={null}
+        onClick={onClick}
+      />
+      {insulGeo && <mesh geometry={insulGeo} material={resources.bubbleMat} dispose={null} onClick={onClick} />}
+      {snowGeo && <mesh geometry={snowGeo} material={resources.snowMat} dispose={null} onClick={onClick} />}
+    </group>
+  );
+}
+
+function IrregularShed3D({
+  specs,
+  framingOnly = false,
+  panelColors = {},
+  weatherType = 'clear',
+  onSelectProduct,
+  dimensionUnit = 'm',
+}: {
+  specs: ProjectSpecs;
+  framingOnly?: boolean;
+  panelColors?: Record<string, string>;
+  weatherType?: string;
+  onSelectProduct?: (product: SelectedProductInfo) => void;
+  dimensionUnit?: 'm' | 'ft';
+}) {
+  const resources = useCanvas3DResources();
+  const boundary = specs.irregularBoundary!;
+  const verts = boundary.vertices;
+  const w = Math.max(1, specs.width || 10);
+  const l = Math.max(1, specs.length || 10);
+  const h = Math.max(1, specs.eaveHeight || 5);
+
+  const wallColor = specs.wallColor || '#0089b6';
+  const roofColor = specs.roofColor || '#0089b6';
+  const gableColor = specs.gableColor || '#0089b6';
+  const cornerColor = specs.cornerFlashingColor || '#0089b6';
+  const baseTrimColor = specs.endFlashingColor || '#0089b6';
+  const ridgeCapColor = specs.ridgeCapColor || '#0089b6';
+  const gutterColor = specs.gutterColor || '#0089b6';
+  const dpColor = specs.downPipeColor || '#0089b6';
+  const crimpedColor = specs.crimpedSheetsColor || specs.wallColor || specs.roofColor || '#0089b6';
+
+  const wallProfile = specs.wallProfile || '7v Profile';
+  const roofProfile = specs.roofProfile || '7v Profile';
+  const wallEffWidth = wallProfile === '6v Profile' ? 0.99 : (wallProfile === '7v Profile' ? 1.188 : 1.0);
+  const roofEffWidth = roofProfile === '6v Profile' ? 0.99 : (roofProfile === '7v Profile' ? 1.188 : 1.0);
+  const girtSpacing = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
+  const isTruss = specs.frameType === 'Truss';
+  const purlinOffset = isTruss
+    ? (specs.roofType === 'Curved' ? 0.255 : 0.25)
+    : (specs.roofType === 'Curved' ? 0.325 : 0.5);
+  const overhang = specs.hasGutters !== false ? 0.075 : 0.50;
+  const wallOuterOffset = 0.01 + (wallProfile === 'Standard' ? 0.018 : 0.030);
+
+  const fmtLen = (m: number) =>
+    dimensionUnit === 'ft' ? `${(m * 3.28084).toFixed(2)} ft (${m.toFixed(2)} m)` : `${m.toFixed(2)} m (${(m * 3.28084).toFixed(1)} ft)`;
+
+  const getIrregRafterY = useCallback(
+    (x: number) => {
+      const slope = (specs.roofSlope || 10) / 100;
+      if (specs.roofType === 'Single Slope') {
+        return h + Math.max(0, x + w / 2) * slope;
+      }
+      if (specs.roofType === 'Curved') {
+        const roofH = (w / 2) * slope * 1.5;
+        const t = Math.max(0, Math.min(1, x / Math.max(0.1, w) + 0.5));
+        return h + 4 * roofH * (t - t * t);
+      }
+      const roofH = (w / 2) * slope;
+      return h + Math.max(0, w / 2 - Math.abs(x)) * (roofH / Math.max(0.1, w / 2));
+    },
+    [h, w, specs.roofSlope, specs.roofType]
+  );
+
+  const getIrregWallTopY = useCallback(
+    (x: number) => getShedRoofSurfaceY(specs, x).y - 0.008,
+    [specs]
+  );
+
+  // 3D threaded SD screw instancing resources with per-sheet color-matched PVC caps
+  const hasSDCaps = specs.hasPVCCaps !== false;
+  const wallScrewGeo = useMemo(() => {
+    const g = resources.getSDScrewGeo(hasSDCaps).clone();
+    // Base screw builds along +Y (cap at +Y, threaded shank at -Y); rotateX(+PI/2) aligns cap to +Z (outward) and threaded shank to -Z (inward into girt)
+    g.rotateX(Math.PI / 2);
+    return g;
+  }, [resources, hasSDCaps]);
+
+  useEffect(() => {
+    return () => {
+      wallScrewGeo.dispose();
+    };
+  }, [wallScrewGeo]);
+
+  const roofScrewGeoY = useMemo(() => resources.getSDScrewGeo(hasSDCaps), [resources, hasSDCaps]);
+
+  // Precompute slab, perimeter edges, columns, and z-bounds
+  const { slabGeo, edges, columns, zMinPoly, zMaxPoly, maxIrregWallTop } = useMemo(() => {
+    const shape = new THREE.Shape();
+    shape.moveTo(verts[0].x, -verts[0].y);
+    for (let i = 1; i < verts.length; i++) {
+      shape.lineTo(verts[i].x, -verts[i].y);
+    }
+    shape.closePath();
+    const sGeo = new THREE.ExtrudeGeometry(shape, { depth: 0.12, bevelEnabled: false });
+    sGeo.rotateX(-Math.PI / 2);
+
+    let signed2 = 0;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    let maxTop = getIrregWallTopY(-w / 2);
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      signed2 += a.x * b.y - b.x * a.y;
+      minZ = Math.min(minZ, a.y);
+      maxZ = Math.max(maxZ, a.y);
+      maxTop = Math.max(maxTop, getIrregWallTopY(a.x));
+    }
+    maxTop = Math.max(maxTop, getIrregWallTopY(0));
+    const ccw = signed2 > 0;
+
+    const edgeList: {
+      idx: number;
+      a: { x: number; y: number };
+      b: { x: number; y: number };
+      len: number;
+      angleY: number;
+      hA: number;
+      hB: number;
+      hMax: number;
+      nx: number;
+      nz: number;
+      sideCode: 'l' | 'r' | 'f' | 'b';
+      wallName: 'Left' | 'Right' | 'Front' | 'Back';
+      isDrainingEave: boolean;
+    }[] = [];
+    const colList: { x: number; z: number; hTop: number }[] = [];
+
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      const dx = b.x - a.x;
+      const dz = b.y - a.y;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.05) continue;
+      const nx = (ccw ? dz : -dz) / len;
+      const nz = (ccw ? -dx : dx) / len;
+      // Orient pStart -> pEnd so local +X runs along edge and local +Z points strictly OUTWARD along (nx, nz)
+      const pStart = ccw ? b : a;
+      const pEnd = ccw ? a : b;
+      const tdx = pEnd.x - pStart.x;
+      const tdz = pEnd.y - pStart.y;
+      const angleY = Math.atan2(-tdz, tdx);
+
+      const hA = getIrregWallTopY(pStart.x);
+      const hB = getIrregWallTopY(pEnd.x);
+      // Account for interior ridge peak / curved arch apex when an edge crosses x = 0
+      let hMax = Math.max(hA, hB);
+      if (specs.roofType !== 'Single Slope' && ((pStart.x <= 0 && pEnd.x >= 0) || (pStart.x >= 0 && pEnd.x <= 0))) {
+        hMax = Math.max(hMax, getIrregWallTopY(0));
+      }
+
+      let wallName: 'Left' | 'Right' | 'Front' | 'Back' = 'Front';
+      let sideCode: 'l' | 'r' | 'f' | 'b' = 'f';
+      if (Math.abs(nx) >= Math.abs(nz)) {
+        wallName = nx < 0 ? 'Left' : 'Right';
+        sideCode = nx < 0 ? 'l' : 'r';
+      } else {
+        wallName = nz < 0 ? 'Front' : 'Back';
+        sideCode = nz < 0 ? 'f' : 'b';
+      }
+
+      const isDrainingEave =
+        len >= 1.2 && (nx < -0.65 || (specs.roofType !== 'Single Slope' && nx > 0.65));
+
+      edgeList.push({ idx: i, a: pStart, b: pEnd, len, angleY, hA, hB, hMax, nx, nz, sideCode, wallName, isDrainingEave });
+    }
+
+    // Place corner columns cleanly INSET along the inward angle bisector so columns never protrude past angled wall cladding
+    for (let i = 0; i < edgeList.length; i++) {
+      const e = edgeList[i];
+      // Find edge whose b matches e.a for corner bisector
+      const prevE = edgeList.find((cand) => Math.hypot(cand.b.x - e.a.x, cand.b.y - e.a.y) < 0.02) || edgeList[(i - 1 + edgeList.length) % edgeList.length];
+      let inX = -(e.nx + prevE.nx);
+      let inZ = -(e.nz + prevE.nz);
+      const inLen = Math.hypot(inX, inZ);
+      if (inLen > 0.05) {
+        inX /= inLen;
+        inZ /= inLen;
+      } else {
+        inX = -e.nx;
+        inZ = -e.nz;
+      }
+      const cornerInset = 0.16;
+      const cx0 = e.a.x + inX * cornerInset;
+      const cz0 = e.a.y + inZ * cornerInset;
+      colList.push({ x: cx0, z: cz0, hTop: getIrregRafterY(cx0) + 0.05 });
+
+      // Intermediate bay columns along this edge (inset strictly behind wall cladding)
+      const bays = Math.max(1, Math.ceil(e.len / 6));
+      for (let k = 1; k < bays; k++) {
+        const t = k / bays;
+        const cx = e.a.x + (e.b.x - e.a.x) * t - e.nx * 0.15;
+        const cz = e.a.y + (e.b.y - e.a.y) * t - e.nz * 0.15;
+        colList.push({ x: cx, z: cz, hTop: getIrregRafterY(cx) + 0.05 });
+      }
+    }
+
+    return {
+      slabGeo: sGeo,
+      edges: edgeList,
+      columns: colList,
+      zMinPoly: isFinite(minZ) ? minZ : 0,
+      zMaxPoly: isFinite(maxZ) ? maxZ : l,
+      maxIrregWallTop: maxTop,
+    };
+  }, [verts, l, w, getIrregWallTopY, getIrregRafterY]);
+
+  useEffect(() => {
+    return () => {
+      slabGeo.dispose();
+    };
+  }, [slabGeo]);
+
+  // Exact mitered exterior corner intersections so 45°/60°/90°/135°/270° corners seal with zero V-gap
+  const { edgeCornerExt, cornerJointCaps } = useMemo(() => {
+    const extMap = new Map<number, { extA: number; extB: number }>();
+    const caps: { x: number; z: number; h: number }[] = [];
+    const flashOff = wallOuterOffset + 0.008;
+
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      const prevE =
+        edges.find((cand) => Math.hypot(cand.b.x - e.a.x, cand.b.y - e.a.y) < 0.03) ||
+        edges[(i - 1 + edges.length) % edges.length];
+      const nextE =
+        edges.find((cand) => Math.hypot(cand.a.x - e.b.x, cand.a.y - e.b.y) < 0.03) ||
+        edges[(i + 1) % edges.length];
+
+      const solveOffsetCorner = (
+        vx: number,
+        vz: number,
+        n1x: number,
+        n1z: number,
+        n2x: number,
+        n2z: number,
+        tx: number,
+        tz: number
+      ) => {
+        const det = n1x * n2z - n1z * n2x;
+        if (Math.abs(det) < 1e-4) {
+          return { ix: vx + n1x * flashOff, iz: vz + n1z * flashOff, ext: 0, isConvex: false };
+        }
+        const d1 = vx * n1x + vz * n1z + flashOff;
+        const d2 = vx * n2x + vz * n2z + flashOff;
+        const ix = (d1 * n2z - n1z * d2) / det;
+        const iz = (n1x * d2 - d1 * n2x) / det;
+        // Project (corner - offsetVertex) along outward tangent direction
+        const ox = vx + n1x * flashOff;
+        const oz = vz + n1z * flashOff;
+        const rawExt = (ix - ox) * tx + (iz - oz) * tz;
+        // Positive rawExt means convex exterior corner needing miter extension to meet adjacent face
+        const clampedExt = Math.max(-0.04, Math.min(0.14, rawExt));
+        return { ix, iz, ext: Math.max(0, clampedExt), isConvex: rawExt > 0.003 };
+      };
+
+      const txE = (e.b.x - e.a.x) / Math.max(0.001, e.len);
+      const tzE = (e.b.y - e.a.y) / Math.max(0.001, e.len);
+      // At e.a, outward tangent pointing past s = 0 is (-txE, -tzE)
+      const cA = solveOffsetCorner(e.a.x, e.a.y, e.nx, e.nz, prevE.nx, prevE.nz, -txE, -tzE);
+      // At e.b, outward tangent pointing past s = len is (+txE, +tzE)
+      const cB = solveOffsetCorner(e.b.x, e.b.y, e.nx, e.nz, nextE.nx, nextE.nz, txE, tzE);
+      extMap.set(e.idx, { extA: cA.ext, extB: cB.ext });
+
+      if (cA.isConvex) {
+        const capH = Math.max(0.2, Math.min(e.hA, prevE.hB));
+        caps.push({ x: cA.ix, z: cA.iz, h: capH });
+      }
+    }
+    return { edgeCornerExt: extMap, cornerJointCaps: caps };
+  }, [edges, wallOuterOffset]);
+
+  // Uniform girt-aligned horizontal split elevation shared across ALL irregular perimeter walls
+  const uniformBotH = getUniformBottomWallHeight(h, maxIrregWallTop, 6.0, girtSpacing, isTruss);
+  const openingVert = getOpeningVerticalPlacement(h, girtSpacing);
+
+  // Pick Rolling Shutter edge matching specs.profileGatePosition (closest outward normal with enough length)
+  const gateEdgeAssignment = useMemo(() => {
+    if (specs.hasWalls === false || specs.hasProfileGate === false || edges.length === 0) return null;
+    const prefWall = specs.profileGatePosition || 'Front';
+    const targetN =
+      prefWall === 'Front' ? { x: 0, z: -1 }
+      : prefWall === 'Back' ? { x: 0, z: 1 }
+      : prefWall === 'Left' ? { x: -1, z: 0 }
+      : { x: 1, z: 0 };
+
+    let bestEdge = edges[0];
+    let bestScore = -Infinity;
+    for (const e of edges) {
+      if (e.len < 2.2) continue;
+      const dot = e.nx * targetN.x + e.nz * targetN.z;
+      const score = dot * 10 + Math.min(e.len, 12) * 0.25;
+      if (score > bestScore) {
+        bestScore = score;
+        bestEdge = e;
+      }
+    }
+    if (!bestEdge || bestEdge.len < 2.0) return null;
+
+    const numCols = Math.max(1, Math.ceil(bestEdge.len / wallEffWidth - 0.001));
+    const targetW = Math.min(4.0, bestEdge.len * 0.55);
+    const maxInterior = numCols >= 3 ? numCols - 2 : numCols;
+    const colsCount = Math.max(1, Math.min(maxInterior, Math.round(targetW / wallEffWidth)));
+    const startCol = Math.floor((numCols - colsCount) / 2);
+    const endCol = startCol + colsCount - 1;
+    const gateStart = startCol * wallEffWidth;
+    const gateEnd = Math.min(bestEdge.len, (endCol + 1) * wallEffWidth);
+    const gateWidth = Math.max(0.8, gateEnd - gateStart);
+    const minEdgeTop = Math.min(bestEdge.hA, bestEdge.hB);
+    const gateHeight = Math.min(3.5, Math.max(2.2, minEdgeTop - 1.1));
+
+    return {
+      edgeIdx: bestEdge.idx,
+      startCol,
+      endCol,
+      gateStart,
+      gateEnd,
+      gateWidth,
+      gateHeight,
+      centerS: (gateStart + gateEnd) / 2,
+    };
+  }, [specs.hasWalls, specs.hasProfileGate, specs.profileGatePosition, edges, wallEffWidth]);
+
+  // Eave Gutters & Box-Profile Downpipes (computed before openings so louvers & windows NEVER overlap downpipes!)
+  const drainageRuns = useMemo(() => getShedEaveDrainageRuns(specs), [specs]);
+
+  // Assign 1680mm Louvers & 1.0m-Sill Windows cleanly on eligible non-gate, downpipe-free columns of perimeter edges
+  const edgeOpeningsMap = useMemo(() => {
+    const map = new Map<
+      number,
+      { colIdx: number; type: 'window' | 'louver'; sStart: number; width: number; yMin: number; yMax: number; centerY: number; height: number }[]
+    >();
+    if (specs.hasWalls === false) return map;
+    const wantWindows = specs.hasWindows !== false;
+    const wantLouvers = specs.hasLouvers !== false;
+    if (!wantWindows && !wantLouvers) return map;
+
+    const winYMin = openingVert.wy - openingVert.wh / 2;
+    const winYMax = openingVert.wy + openingVert.wh / 2;
+    const louverYMin = openingVert.ly - openingVert.louverH / 2;
+    const louverYMax = openingVert.ly + openingVert.louverH / 2;
+
+    edges.forEach((edge) => {
+      if (edge.len < wallEffWidth * 3.0) return;
+      const numCols = Math.max(1, Math.ceil(edge.len / wallEffWidth - 0.001));
+      const isGateEdge = gateEdgeAssignment?.edgeIdx === edge.idx;
+      const list: { colIdx: number; type: 'window' | 'louver'; sStart: number; width: number; yMin: number; yMax: number; centerY: number; height: number }[] = [];
+
+      // Collect exact local s-coordinates of all downpipes mounted on this edge
+      const edgeRun = specs.hasDownPipes !== false && specs.hasRoof !== false
+        ? drainageRuns.find((r) => r.id === `irreg_eave_${edge.idx}`)
+        : undefined;
+      const edgePipeSs = edgeRun ? edgeRun.outlets.map((o) => o.t * edge.len) : [];
+
+      // Collect exact local s-coordinates of ALL structural pillars/columns near this edge
+      // (corner pillars, intermediate bay pillars, and any nearby interior/corner columns)
+      // so NO window or louver is ever positioned in front of a structural pillar or its footing.
+      const txE = (edge.b.x - edge.a.x) / Math.max(0.001, edge.len);
+      const tzE = (edge.b.y - edge.a.y) / Math.max(0.001, edge.len);
+      const baysForEdge = Math.max(1, Math.ceil(edge.len / 6));
+      const edgePillarSs: number[] = [0, edge.len];
+      for (let k = 1; k < baysForEdge; k++) {
+        edgePillarSs.push((k / baysForEdge) * edge.len);
+      }
+      columns.forEach((col) => {
+        const relX = col.x - edge.a.x;
+        const relZ = col.z - edge.a.y;
+        const projS = relX * txE + relZ * tzE;
+        const perpDist = Math.abs(relX * edge.nx + relZ * edge.nz);
+        if (projS >= -0.35 && projS <= edge.len + 0.35 && perpDist <= 0.85) {
+          edgePillarSs.push(Math.max(0, Math.min(edge.len, projS)));
+        }
+      });
+      edgePillarSs.sort((a, b) => a - b);
+
+      const isColClearOfGate = (c: number) => {
+        if (c <= 0 || c >= numCols - 1) return false;
+        if (isGateEdge && gateEdgeAssignment && c >= gateEdgeAssignment.startCol - 1 && c <= gateEdgeAssignment.endCol + 1) {
+          return false;
+        }
+        return true;
+      };
+
+      const isColClearOfPipes = (c: number, sidePad: number) => {
+        const sStart = c * wallEffWidth;
+        const colW = Math.min(wallEffWidth, edge.len - sStart);
+        return !edgePipeSs.some((sp) => sp >= sStart - sidePad && sp <= sStart + colW + sidePad);
+      };
+
+      const isColClearOfPillars = (c: number, sidePad: number) => {
+        const sStart = c * wallEffWidth;
+        const colW = Math.min(wallEffWidth, edge.len - sStart);
+        return !edgePillarSs.some((sp) => sp >= sStart - sidePad && sp <= sStart + colW + sidePad);
+      };
+
+      const isSideish = Math.abs(edge.nx) > 0.35;
+      const lPos = specs.louversPosition || 'Left & Right';
+      const allowLouverOnEdge =
+        wantLouvers &&
+        ((lPos === 'Left & Right' && isSideish) ||
+          (lPos === 'Front & Back' && !isSideish) ||
+          lPos === 'All Sides' ||
+          (lPos === 'Left' && edge.wallName === 'Left') ||
+          (lPos === 'Right' && edge.wallName === 'Right'));
+
+      const wPos = specs.windowsPosition || 'Left & Right';
+      const allowWinOnEdge =
+        wantWindows &&
+        ((wPos === 'Left & Right' && isSideish) ||
+          (wPos === 'Front & Back' && !isSideish) ||
+          wPos === 'All Sides' ||
+          (wPos === 'Left' && edge.wallName === 'Left') ||
+          (wPos === 'Right' && edge.wallName === 'Right'));
+
+      const usedCols = new Set<number>();
+      if (allowLouverOnEdge) {
+        const step = Math.max(3, Math.round(5.2 / wallEffWidth));
+        for (let baseC = 1; baseC < numCols - 1; baseC += step) {
+          // If nominal column overlaps a downpipe or structural pillar, probe nearest conflict-free neighbor columns
+          const candidates = [baseC, baseC + 1, baseC - 1, baseC + 2, baseC - 2];
+          for (const c of candidates) {
+            if (!isColClearOfGate(c) || usedCols.has(c) || usedCols.has(c - 1) || usedCols.has(c + 1)) continue;
+            if (!isColClearOfPipes(c, 0.24)) continue;
+            if (!isColClearOfPillars(c, 0.24)) continue;
+            const sStart = c * wallEffWidth;
+            const colW = Math.min(wallEffWidth, edge.len - sStart);
+            const colTop = Math.min(
+              getIrregWallTopY(edge.a.x + ((edge.b.x - edge.a.x) * sStart) / edge.len),
+              getIrregWallTopY(edge.a.x + ((edge.b.x - edge.a.x) * (sStart + colW)) / edge.len)
+            );
+            if (colTop < louverYMax + 0.18) continue;
+            list.push({
+              colIdx: c,
+              type: 'louver',
+              sStart,
+              width: colW,
+              yMin: louverYMin,
+              yMax: louverYMax,
+              centerY: openingVert.ly,
+              height: openingVert.louverH,
+            });
+            usedCols.add(c);
+            break;
+          }
+        }
+      }
+
+      if (allowWinOnEdge) {
+        // Deduplicate pillar coordinates into clean structural bays along this edge, then center each window
+        // inside an open structural bay strictly away from every column & footing (sidePad = 0.30 m).
+        const mergedPillars: number[] = [];
+        for (const sp of edgePillarSs) {
+          if (mergedPillars.length === 0 || sp - mergedPillars[mergedPillars.length - 1] > 0.35) {
+            mergedPillars.push(sp);
+          }
+        }
+
+        const tryPlaceWindowInCol = (c: number) => {
+          if (!isColClearOfGate(c) || usedCols.has(c) || usedCols.has(c - 1) || usedCols.has(c + 1)) return false;
+          if (!isColClearOfPipes(c, WINDOW_CANOPY_SIDE_MARGIN + 0.24)) return false;
+          if (!isColClearOfPillars(c, 0.30)) return false;
+          const sStart = c * wallEffWidth;
+          const colW = Math.min(wallEffWidth, edge.len - sStart);
+          const colTop = Math.min(
+            getIrregWallTopY(edge.a.x + ((edge.b.x - edge.a.x) * sStart) / edge.len),
+            getIrregWallTopY(edge.a.x + ((edge.b.x - edge.a.x) * (sStart + colW)) / edge.len)
+          );
+          if (colTop < winYMax + 0.65) return false;
+          list.push({
+            colIdx: c,
+            type: 'window',
+            sStart,
+            width: colW,
+            yMin: winYMin,
+            yMax: winYMax,
+            centerY: openingVert.wy,
+            height: openingVert.wh,
+          });
+          usedCols.add(c);
+          return true;
+        };
+
+        for (let b = 0; b < mergedPillars.length - 1; b++) {
+          const bayStart = mergedPillars[b];
+          const bayEnd = mergedPillars[b + 1];
+          const baySpan = bayEnd - bayStart;
+          if (baySpan < wallEffWidth + 0.62) continue;
+          const bayMidS = (bayStart + bayEnd) / 2;
+          const midCol = Math.floor((bayMidS - wallEffWidth / 2) / wallEffWidth + 0.5);
+          const candidates = [midCol, midCol - 1, midCol + 1, midCol - 2, midCol + 2];
+          for (const c of candidates) {
+            const sMid = (c + 0.5) * wallEffWidth;
+            if (sMid < bayStart + 0.35 || sMid > bayEnd - 0.35) continue;
+            if (tryPlaceWindowInCol(c)) break;
+          }
+        }
+      }
+
+      if (list.length > 0) map.set(edge.idx, list);
+    });
+    return map;
+  }, [specs.hasWalls, specs.hasWindows, specs.hasLouvers, specs.hasDownPipes, specs.hasRoof, specs.louversPosition, specs.windowsPosition, edges, columns, wallEffWidth, gateEdgeAssignment, drainageRuns, openingVert, getIrregWallTopY]);
+
+  // Helper: Exact developed sloped/curved roof sheet length between xA and xB
+  const measureRoofArcLen = useCallback(
+    (xA: number, xB: number) => {
+      const a = Math.min(xA, xB);
+      const b = Math.max(xA, xB);
+      if (b - a < 0.01) return 0;
+      const steps = specs.roofType === 'Curved' ? 14 : 2;
+      let lenAcc = 0;
+      let prevX = a;
+      let prevY = getShedRoofSurfaceY(specs, a).y;
+      for (let i = 1; i <= steps; i++) {
+        const cx = a + (i / steps) * (b - a);
+        const cy = getShedRoofSurfaceY(specs, cx).y;
+        lenAcc += Math.hypot(cx - prevX, cy - prevY);
+        prevX = cx;
+        prevY = cy;
+      }
+      return lenAcc;
+    },
+    [specs]
+  );
+
+  // Turbo Ventilators strictly inside full-width irregular roof columns (clearance-verified against polygon walls & ridge cap)
+  const irregTurboVents = useMemo(() => {
+    if (specs.hasRoof === false || specs.hasTurboVents === false) return [];
+    const totalZ = Math.max(0.5, zMaxPoly - zMinPoly);
+    const numCols = Math.max(1, Math.ceil(totalZ / roofEffWidth - 0.001));
+    const ventCols = getTurboVentColIndices(numCols, totalZ, roofEffWidth, specs.hasPolySheets !== false);
+    const polySet = new Set(getPolycarbonateColIndices(numCols, totalZ, roofEffWidth));
+    const pSpacing = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
+    const vents: {
+      key: string;
+      colIdx: number;
+      slopeSide: 'single' | 'd1' | 'd2';
+      x: number;
+      y: number;
+      z: number;
+      angleZ: number;
+      ventSpan: number;
+      cutXStart: number;
+      cutXEnd: number;
+      halfSpanX: number;
+      lowerPanelKey: string;
+      upperPanelKey: string;
+      basePanelKey: string;
+    }[] = [];
+
+    const intersectIntervalLists = (
+      a: [number, number][],
+      b: [number, number][]
+    ): [number, number][] => {
+      const out: [number, number][] = [];
+      for (const ia of a) {
+        for (const ib of b) {
+          const lo = Math.max(ia[0], ib[0]);
+          const hi = Math.min(ia[1], ib[1]);
+          if (hi - lo > 0.2) out.push([lo, hi]);
+        }
+      }
+      return out;
+    };
+
+    ventCols.forEach((colIdx, vIdx) => {
+      if (polySet.has(colIdx)) return;
+      const cz0 = zMinPoly + colIdx * roofEffWidth;
+      const cz1 = Math.min(zMaxPoly, cz0 + roofEffWidth);
+      // Require full sheet width so the molded corrugated turbo base never overhangs a clipped endwall
+      if (cz1 - cz0 < roofEffWidth - 0.015) return;
+      const pz = cz0 + roofEffWidth / 2;
+
+      // Intersect polygon X-intervals across the ENTIRE width [cz0, cz1] of this sheet column
+      const iv0 = getPolygonXIntervalsAtZ(verts, cz0 + 0.02);
+      const ivM = getPolygonXIntervalsAtZ(verts, pz);
+      const iv1 = getPolygonXIntervalsAtZ(verts, cz1 - 0.02);
+      const safeIvs = intersectIntervalLists(intersectIntervalLists(iv0, ivM), iv1);
+      if (safeIvs.length === 0) return;
+
+      // Pick the widest continuous safe interval in this column
+      const iv = safeIvs.reduce((best, cur) => (cur[1] - cur[0] > best[1] - best[0] ? cur : best), safeIvs[0]);
+      const tryPlaceOnSide = (slopeSide: 'single' | 'd1' | 'd2') => {
+        const edgePad = 0.32;
+        const ridgePad = 0.44; // Strictly clear of ±0.34m ridge cap wing
+        let boundMin = iv[0] + edgePad;
+        let boundMax = iv[1] - edgePad;
+        if (slopeSide === 'd1') {
+          boundMax = Math.min(boundMax, -ridgePad);
+        } else if (slopeSide === 'd2') {
+          boundMin = Math.max(boundMin, ridgePad);
+        }
+        const availX = boundMax - boundMin;
+        if (availX < 1.08) return false;
+
+        // Place near upper-middle of available slope run (authentic industrial ridge-adjacent vent position)
+        const desiredX =
+          slopeSide === 'single'
+            ? boundMin + availX * 0.68
+            : slopeSide === 'd1'
+            ? Math.max(boundMin + 0.58, boundMax - Math.min(availX * 0.38, 1.35))
+            : Math.min(boundMax - 0.58, boundMin + Math.min(availX * 0.38, 1.35));
+
+        const surf = getShedRoofSurfaceY(specs, desiredX);
+        const angleZ =
+          specs.roofType === 'Single Slope'
+            ? surf.slopeAngle
+            : desiredX < 0
+            ? surf.slopeAngle
+            : -surf.slopeAngle;
+        const cosA = Math.max(0.45, Math.cos(angleZ));
+        const maxFitSpan = (availX - 0.12) / cosA;
+        const ventSpan = Math.min(Math.max(1.05, Math.min(1.48, pSpacing)), maxFitSpan);
+        if (ventSpan < 0.98) return false;
+
+        const halfSpanX = (ventSpan / 2) * cosA;
+        const targetX = Math.max(boundMin + halfSpanX + 0.04, Math.min(boundMax - halfSpanX - 0.04, desiredX));
+        if (
+          !pointInPolygon2D(targetX - halfSpanX, cz0 + 0.03, verts) ||
+          !pointInPolygon2D(targetX + halfSpanX, cz0 + 0.03, verts) ||
+          !pointInPolygon2D(targetX - halfSpanX, cz1 - 0.03, verts) ||
+          !pointInPolygon2D(targetX + halfSpanX, cz1 - 0.03, verts)
+        ) {
+          return false;
+        }
+
+        const finalSurf = getShedRoofSurfaceY(specs, targetX);
+        const finalAngleZ =
+          specs.roofType === 'Single Slope'
+            ? finalSurf.slopeAngle
+            : targetX < 0
+            ? finalSurf.slopeAngle
+            : -finalSurf.slopeAngle;
+        const finalCosA = Math.max(0.45, Math.cos(finalAngleZ));
+        const finalHalfSpanX = (ventSpan / 2) * finalCosA;
+        const overlapX = 0.10 * finalCosA;
+        const cutXStart = targetX - finalHalfSpanX + overlapX;
+        const cutXEnd = targetX + finalHalfSpanX - overlapX;
+        const baseKey = `irreg_${slopeSide}_sheet_${colIdx}_seg_0`;
+
+        vents.push({
+          key: `irreg_vent_${colIdx}_${slopeSide}`,
+          colIdx,
+          slopeSide,
+          x: targetX,
+          y: finalSurf.y,
+          z: pz,
+          angleZ: finalAngleZ,
+          ventSpan,
+          cutXStart,
+          cutXEnd,
+          halfSpanX: finalHalfSpanX,
+          lowerPanelKey: `${baseKey}_lo`,
+          upperPanelKey: `${baseKey}_hi`,
+          basePanelKey: baseKey,
+        });
+        return true;
+      };
+
+      if (specs.roofType === 'Single Slope') {
+        tryPlaceOnSide('single');
+      } else if (w >= 7) {
+        tryPlaceOnSide('d1');
+        tryPlaceOnSide('d2');
+      } else {
+        const primary: 'd1' | 'd2' = vIdx % 2 === 0 ? 'd1' : 'd2';
+        const secondary: 'd1' | 'd2' = primary === 'd1' ? 'd2' : 'd1';
+        if (!tryPlaceOnSide(primary)) tryPlaceOnSide(secondary);
+      }
+    });
+    return vents;
+  }, [specs, verts, zMinPoly, zMaxPoly, roofEffWidth, w]);
+
+  // Build Corrugated Roof Strips clipped precisely to irregular polygon AND cleanly cut out around turbo vent bases!
+  const roofStrips = useMemo(() => {
+    if (specs.hasRoof === false) return [];
+    const totalZ = Math.max(0.5, zMaxPoly - zMinPoly);
+    const numCols = Math.max(1, Math.ceil(totalZ / roofEffWidth - 0.001));
+    const polyColSet = new Set(getPolycarbonateColIndices(numCols, totalZ, roofEffWidth));
+    const vertexZs = Array.from(new Set(verts.map((v) => v.y))).sort((a, b) => a - b);
+
+    const strips: {
+      key: string;
+      panelKey: string;
+      colIdx: number;
+      segIdx: number;
+      z0: number;
+      z1: number;
+      zPhaseOffset: number;
+      xStart0: number;
+      xEnd0: number;
+      xStart1: number;
+      xEnd1: number;
+      cutLengthM: number;
+      minEdgeLengthM: number;
+      coverWidthM: number;
+      isSkylight: boolean;
+      isVentSheet: boolean;
+      colorHex: string;
+    }[] = [];
+
+    const pushRoofSubStrip = (
+      baseKey: string,
+      subSuffix: string,
+      colIdx: number,
+      ivIdx: number,
+      sIdx: number,
+      za: number,
+      zb: number,
+      cz0: number,
+      colFullW: number,
+      xS0: number,
+      xE0: number,
+      xS1: number,
+      xE1: number,
+      isSkylight: boolean,
+      isVentSheet: boolean
+    ) => {
+      if (xE0 - xS0 < 0.03 && xE1 - xS1 < 0.03) return;
+      const pKey = subSuffix ? `${baseKey}_${subSuffix}` : baseKey;
+      const colHex = panelColors[pKey]
+        ? getPanelColor(pKey, roofColor, 'roof', specs, panelColors)
+        : getPanelColor(baseKey, roofColor, 'roof', specs, panelColors);
+      const len0 = measureRoofArcLen(xS0, xE0);
+      const len1 = measureRoofArcLen(xS1, xE1);
+      strips.push({
+        key: `${pKey}_${sIdx}`,
+        panelKey: pKey,
+        colIdx,
+        segIdx: ivIdx,
+        z0: za,
+        z1: zb,
+        zPhaseOffset: za - cz0,
+        xStart0: xS0,
+        xEnd0: xE0,
+        xStart1: xS1,
+        xEnd1: xE1,
+        cutLengthM: Math.max(len0, len1),
+        minEdgeLengthM: Math.min(len0, len1),
+        coverWidthM: colFullW,
+        isSkylight,
+        isVentSheet,
+        colorHex: colHex,
+      });
+    };
+
+    const emitSlopeStripWithVentCutout = (
+      slopeSide: 'single' | 'd1' | 'd2',
+      baseKey: string,
+      colIdx: number,
+      ivIdx: number,
+      sIdx: number,
+      za: number,
+      zb: number,
+      cz0: number,
+      colFullW: number,
+      xS0: number,
+      xE0: number,
+      xS1: number,
+      xE1: number,
+      isSkylight: boolean
+    ) => {
+      const vent = !isSkylight
+        ? irregTurboVents.find(
+            (v) =>
+              v.colIdx === colIdx &&
+              v.slopeSide === slopeSide &&
+              v.cutXEnd > Math.min(xS0, xS1) + 0.02 &&
+              v.cutXStart < Math.max(xE0, xE1) - 0.02
+          )
+        : undefined;
+
+      if (!vent) {
+        pushRoofSubStrip(baseKey, '', colIdx, ivIdx, sIdx, za, zb, cz0, colFullW, xS0, xE0, xS1, xE1, isSkylight, false);
+        return;
+      }
+
+      // Split roof sheet & insulation cleanly around [vent.cutXStart, vent.cutXEnd] so the transparent
+      // corrugated polycarbonate turbo vent base nests flush between lower & upper sheets with zero clipping!
+      const isRightSlope = slopeSide === 'd2';
+      const negSuffix = isRightSlope ? 'hi' : 'lo';
+      const posSuffix = isRightSlope ? 'lo' : 'hi';
+      if (vent.cutXStart > Math.min(xS0, xS1) + 0.04) {
+        pushRoofSubStrip(
+          baseKey,
+          negSuffix,
+          colIdx,
+          ivIdx,
+          sIdx,
+          za,
+          zb,
+          cz0,
+          colFullW,
+          xS0,
+          Math.min(xE0, vent.cutXStart),
+          xS1,
+          Math.min(xE1, vent.cutXStart),
+          false,
+          true
+        );
+      }
+      if (vent.cutXEnd < Math.max(xE0, xE1) - 0.04) {
+        pushRoofSubStrip(
+          baseKey,
+          posSuffix,
+          colIdx,
+          ivIdx,
+          sIdx,
+          za,
+          zb,
+          cz0,
+          colFullW,
+          Math.max(xS0, vent.cutXEnd),
+          xE0,
+          Math.max(xS1, vent.cutXEnd),
+          xE1,
+          false,
+          true
+        );
+      }
+    };
+
+    for (let colIdx = 0; colIdx < numCols; colIdx++) {
+      const cz0 = zMinPoly + colIdx * roofEffWidth;
+      const cz1 = Math.min(zMaxPoly, cz0 + roofEffWidth);
+      if (cz1 - cz0 < 0.02) continue;
+      const colFullW = cz1 - cz0;
+
+      // Subdivide [cz0, cz1] at any polygon vertex Z strictly inside (cz0, cz1)
+      const splitPts = [cz0];
+      for (const vz of vertexZs) {
+        if (vz > cz0 + 0.01 && vz < cz1 - 0.01) splitPts.push(vz);
+      }
+      splitPts.push(cz1);
+
+      const isSkylightCol = specs.hasPolySheets !== false && polyColSet.has(colIdx);
+
+      for (let s = 0; s < splitPts.length - 1; s++) {
+        const za = splitPts[s];
+        const zb = splitPts[s + 1];
+        if (zb - za < 0.015) continue;
+        const zMid = (za + zb) / 2;
+        const midIvs = getPolygonXIntervalsAtZ(verts, zMid);
+        const aIvs = getPolygonXIntervalsAtZ(verts, za + 0.002);
+        const bIvs = getPolygonXIntervalsAtZ(verts, zb - 0.002);
+
+        // Match intervals by maximum horizontal overlap so L-shape notches & concave steps never cross-wire
+        const matchBestIv = (candidates: [number, number][], target: [number, number]): [number, number] => {
+          let best = target;
+          let bestOverlap = -Infinity;
+          for (const c of candidates) {
+            const ov = Math.min(c[1], target[1]) - Math.max(c[0], target[0]);
+            if (ov > bestOverlap) {
+              bestOverlap = ov;
+              best = c;
+            }
+          }
+          return bestOverlap > -0.25 ? best : target;
+        };
+
+        // Evaluate overhang independently at zSample so chamfered/tapered edges track smoothly with zero jagged steps
+        const getEndOverhangAtZ = (xVal: number, zSample: number, sideDir: -1 | 1): number => {
+          const checkX = xVal + sideDir * 0.18;
+          if (pointInPolygon2D(checkX, zSample, verts)) return 0; // Re-entrant corner: stop flush at adjacent wall!
+          for (const e of edges) {
+            const zLo = Math.min(e.a.y, e.b.y) - 0.05;
+            const zHi = Math.max(e.a.y, e.b.y) + 0.05;
+            if (zSample < zLo || zSample > zHi) continue;
+            const denom = e.b.y - e.a.y;
+            if (Math.abs(denom) < 0.01) continue;
+            const t = (zSample - e.a.y) / denom;
+            if (t < -0.02 || t > 1.02) continue;
+            const ex = e.a.x + t * (e.b.x - e.a.x);
+            if (Math.abs(ex - xVal) < 0.16) {
+              return e.isDrainingEave ? overhang : 0.04;
+            }
+          }
+          return overhang;
+        };
+
+        midIvs.forEach((mIv, ivIdx) => {
+          const ivA = matchBestIv(aIvs, mIv);
+          const ivB = matchBestIv(bIvs, mIv);
+          const leftOvA = getEndOverhangAtZ(ivA[0], za + 0.002, -1);
+          const rightOvA = getEndOverhangAtZ(ivA[1], za + 0.002, 1);
+          const leftOvB = getEndOverhangAtZ(ivB[0], zb - 0.002, -1);
+          const rightOvB = getEndOverhangAtZ(ivB[1], zb - 0.002, 1);
+
+          if (specs.roofType === 'Single Slope') {
+            emitSlopeStripWithVentCutout(
+              'single',
+              `irreg_single_sheet_${colIdx}_seg_${ivIdx}`,
+              colIdx,
+              ivIdx,
+              s,
+              za,
+              zb,
+              cz0,
+              colFullW,
+              ivA[0] - leftOvA,
+              ivA[1] + Math.min(0.05, rightOvA),
+              ivB[0] - leftOvB,
+              ivB[1] + Math.min(0.05, rightOvB),
+              isSkylightCol
+            );
+          } else {
+            // Left slope (x <= 0)
+            if (mIv[0] < -0.05) {
+              emitSlopeStripWithVentCutout(
+                'd1',
+                `irreg_d1_sheet_${colIdx}_seg_${ivIdx}`,
+                colIdx,
+                ivIdx,
+                s,
+                za,
+                zb,
+                cz0,
+                colFullW,
+                ivA[0] - leftOvA,
+                Math.min(0, ivA[1]),
+                ivB[0] - leftOvB,
+                Math.min(0, ivB[1]),
+                isSkylightCol
+              );
+            }
+            // Right slope (x >= 0)
+            if (mIv[1] > 0.05) {
+              emitSlopeStripWithVentCutout(
+                'd2',
+                `irreg_d2_sheet_${colIdx}_seg_${ivIdx}`,
+                colIdx,
+                ivIdx,
+                s,
+                za,
+                zb,
+                cz0,
+                colFullW,
+                Math.max(0, ivA[0]),
+                ivA[1] + rightOvA,
+                Math.max(0, ivB[0]),
+                ivB[1] + rightOvB,
+                isSkylightCol
+              );
+            }
+          }
+        });
+      }
+    }
+    return strips;
+  }, [specs, verts, edges, zMinPoly, zMaxPoly, roofEffWidth, roofColor, overhang, panelColors, irregTurboVents, measureRoofArcLen]);
+
+  // Ridge Cap Z-segments along x = 0 inside irregular polygon
+  const ridgeZIntervals = useMemo(() => {
+    if (specs.hasRoof === false || specs.hasRidgeCap === false || specs.roofType === 'Single Slope') return [];
+    return getPolygonZIntervalsAtX(verts, 0);
+  }, [specs.hasRoof, specs.hasRidgeCap, specs.roofType, verts]);
+
+  // Roof Purlins (running along Z, strictly inset 80mm inside irregular polygon walls so framing never protrudes!)
+  const purlinRuns = useMemo(() => {
+    if (specs.hasSecondarySteel === false || specs.hasRoof === false) return [];
+    const pSpacing = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
+    const xCoords: number[] = [];
+    for (let px = -w / 2 + 0.35; px <= w / 2 - 0.35; px += pSpacing) {
+      xCoords.push(px);
+    }
+    const runs: { x: number; y: number; zStart: number; zEnd: number; rotZ: number }[] = [];
+    xCoords.forEach((px) => {
+      const ivs = getPolygonZIntervalsAtX(verts, px);
+      const surf = getShedRoofSurfaceY(specs, px);
+      const rotZ =
+        specs.roofType === 'Single Slope'
+          ? surf.slopeAngle
+          : px < 0
+          ? surf.slopeAngle
+          : -surf.slopeAngle;
+      ivs.forEach(([z0, z1]) => {
+        const iz0 = z0 + 0.08;
+        const iz1 = z1 - 0.08;
+        if (iz1 - iz0 > 0.25) {
+          runs.push({ x: px, y: surf.y - 0.09, zStart: iz0, zEnd: iz1, rotZ });
+        }
+      });
+    });
+    return runs;
+  }, [specs, verts, w]);
+
+  // Portal Rafters across irregular polygon at ~6m bay spacing (smooth 10-segment curved arches + strictly inset 100mm inside angled perimeter walls!)
+  const rafterSpans = useMemo(() => {
+    if (specs.hasPrimarySteel === false || specs.hasRoof === false) return [];
+    const totalZ = Math.max(1, zMaxPoly - zMinPoly);
+    const numBays = Math.max(1, Math.ceil(totalZ / 6));
+    const list: { z: number; x0: number; x1: number; y0: number; y1: number }[] = [];
+    for (let i = 0; i <= numBays; i++) {
+      const rawZ = zMinPoly + (i / numBays) * totalZ;
+      const pz = i === 0 ? rawZ + 0.14 : i === numBays ? rawZ - 0.14 : rawZ;
+      const ivs = getPolygonXIntervalsAtZ(verts, pz);
+      ivs.forEach(([rawXa, rawXb]) => {
+        const xa = rawXa + 0.10;
+        const xb = rawXb - 0.10;
+        if (xb - xa < 0.3) return;
+        if (specs.roofType === 'Single Slope') {
+          list.push({ z: pz, x0: xa, x1: xb, y0: getIrregRafterY(xa), y1: getIrregRafterY(xb) });
+        } else if (specs.roofType === 'Curved') {
+          const archSegs = 10;
+          for (let k = 0; k < archSegs; k++) {
+            const x0 = xa + (k / archSegs) * (xb - xa);
+            const x1 = xa + ((k + 1) / archSegs) * (xb - xa);
+            list.push({ z: pz, x0, x1, y0: getIrregRafterY(x0), y1: getIrregRafterY(x1) });
+          }
+        } else {
+          if (xa < -0.05) {
+            const xMid = Math.min(0, xb);
+            list.push({ z: pz, x0: xa, x1: xMid, y0: getIrregRafterY(xa), y1: getIrregRafterY(xMid) });
+          }
+          if (xb > 0.05) {
+            const xMid = Math.max(0, xa);
+            list.push({ z: pz, x0: xMid, x1: xb, y0: getIrregRafterY(xMid), y1: getIrregRafterY(xb) });
+          }
+        }
+      });
+    }
+    return list;
+  }, [specs.hasPrimarySteel, specs.hasRoof, specs.roofType, verts, zMinPoly, zMaxPoly, getIrregRafterY]);
+
+  // Color-matched 3D Threaded Roof SD Screws on irregular sheds (slope-normal oriented, crest-centered & strictly concealed under gable/rake flashing!)
+  const irregRoofScrewsByColor = useMemo(() => {
+    const map = new Map<string, { positions: [number, number, number][]; rotations: [number, number, number][] }>();
+    if (framingOnly || specs.hasRoof === false || specs.hasSDScrews === false) return map;
+    const roofPeakH = roofProfile === 'Standard' ? 0.018 : 0.030;
+    const hasGableFlash = specs.hasGables !== false;
+    const gableCoverDist = 0.24;
+    const totalZ = Math.max(0.5, zMaxPoly - zMinPoly);
+    const numCols = Math.max(1, Math.ceil(totalZ / roofEffWidth - 0.001));
+    const polySet = new Set(getPolycarbonateColIndices(numCols, totalZ, roofEffWidth));
+    const nonEaveEdges = edges.filter((e) => !e.isDrainingEave);
+
+    const isNearGableFlashing = (wx: number, wz: number) => {
+      if (!hasGableFlash) return false;
+      for (const e of nonEaveEdges) {
+        const dx = e.b.x - e.a.x;
+        const dz = e.b.y - e.a.y;
+        const lenSq = dx * dx + dz * dz || 1;
+        const t = Math.max(0, Math.min(1, ((wx - e.a.x) * dx + (wz - e.a.y) * dz) / lenSq));
+        const cx = e.a.x + t * dx;
+        const cz = e.a.y + t * dz;
+        if (Math.hypot(wx - cx, wz - cz) <= gableCoverDist) return true;
+      }
+      return false;
+    };
+
+    const pushScrew = (hex: string, pos: [number, number, number], rot: [number, number, number]) => {
+      const k = normalizeHexColor(hex);
+      let entry = map.get(k);
+      if (!entry) {
+        entry = { positions: [], rotations: [] };
+        map.set(k, entry);
+      }
+      entry.positions.push(pos);
+      entry.rotations.push(rot);
+    };
+
+    const is7v = roofProfile === '7v Profile';
+    const is6v = roofProfile === '6v Profile';
+    const pitchW = is6v || is7v ? 0.198 : 0.076;
+
+    purlinRuns.forEach((pr) => {
+      const surf = getShedRoofSurfaceY(specs, pr.x);
+      // Skip roof-sheet purlin screws directly under the ridge cap (IrregularRidgeCap renders its own crest-spaced ridge screws!)
+      const isUnderRidge = specs.roofType !== 'Single Slope' && specs.hasRidgeCap !== false && Math.abs(pr.x) <= 0.34;
+      if (isUnderRidge) return;
+      const nx = -Math.sin(pr.rotZ);
+      const ny = Math.cos(pr.rotZ);
+      const normalSeat = roofPeakH - 0.001;
+      const screwX = pr.x + nx * normalSeat;
+      const screwY = surf.y + ny * normalSeat;
+
+      for (let colIdx = 0; colIdx < numCols; colIdx++) {
+        const cz0 = zMinPoly + colIdx * roofEffWidth;
+        const cz1 = Math.min(zMaxPoly, cz0 + roofEffWidth);
+        if (cz1 < pr.zStart || cz0 > pr.zEnd) continue;
+        // Skip roof purlin screws inside any turbo vent base zone on this column (SpinningTurboVent renders its own crest screws)
+        const ventOnCol = irregTurboVents.find(
+          (v) =>
+            v.colIdx === colIdx &&
+            Math.abs(pr.x - v.x) <= v.halfSpanX + 0.06
+        );
+        if (ventOnCol) continue;
+
+        const isSky = specs.hasPolySheets !== false && polySet.has(colIdx);
+        const slopeTag: 'single' | 'd1' | 'd2' =
+          specs.roofType === 'Single Slope' ? 'single' : pr.x < 0 ? 'd1' : 'd2';
+        const baseKey = `irreg_${slopeTag}_sheet_${colIdx}_seg_0`;
+        const colVent = irregTurboVents.find((v) => v.colIdx === colIdx && v.slopeSide === slopeTag);
+        let pKey = baseKey;
+        if (colVent) {
+          const isNegSide = pr.x < colVent.x;
+          const subKey = slopeTag === 'd2' ? (isNegSide ? colVent.upperPanelKey : colVent.lowerPanelKey) : (isNegSide ? colVent.lowerPanelKey : colVent.upperPanelKey);
+          if (panelColors[subKey]) pKey = subKey;
+        }
+        const cHex = isUnderRidge
+          ? ridgeCapColor
+          : isSky
+          ? '#e2e8f0'
+          : getPanelColor(pKey, roofColor, 'roof', specs, panelColors);
+
+        const stepCount = is6v || is7v ? (is7v ? 7 : 6) : Math.floor((cz1 - cz0) / pitchW);
+        const stepInc = is6v || is7v ? 2 : 4;
+        for (let k = 0; k < stepCount; k += stepInc) {
+          const offset = is6v || is7v ? 0.022813 + k * 0.198 : (k + 0.5) * pitchW;
+          const pz = cz0 + offset;
+          if (pz <= pr.zStart + 0.04 || pz >= pr.zEnd - 0.04) continue;
+          if (!pointInPolygon2D(pr.x, pz, verts)) continue;
+          if (isNearGableFlashing(pr.x, pz)) continue;
+          pushScrew(cHex, [screwX, screwY, pz], [0, 0, pr.rotZ]);
+        }
+      }
+    });
+    return map;
+  }, [framingOnly, specs, roofProfile, zMinPoly, zMaxPoly, roofEffWidth, edges, purlinRuns, ridgeCapColor, roofColor, panelColors, verts, irregTurboVents]);
+
+  const fDepth = Math.max(0.6, Math.round(h * 0.2 * 10) / 10) + 0.3;
+  const gWallT = 0.022;
+  const gutterW = 0.24;
+  const gutterH = 0.22;
+  const pipeDepth = 0.10;
+  const pipeWidth = 0.12;
+
+  return (
+    <group position={[0, 0, -l / 2]}>
+      {/* Irregular RCC Plinth / Floor Slab */}
+      <mesh
+        geometry={slabGeo}
+        position={[0, -0.06, 0]}
+        receiveShadow
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectProduct?.({
+            id: 'irregular_boundary_slab',
+            title: `Irregular Boundary PEB Slab (${boundary.label})`,
+            category: 'Structure',
+            subtitle: `${verts.length}-Vertex Custom Site Footprint`,
+            specsList: [
+              { label: 'Boundary Shape', value: boundary.label },
+              { label: 'Floor Area', value: `${boundary.areaM2.toFixed(1)} m²` },
+              { label: 'Wall Perimeter', value: fmtLen(boundary.perimeterM) },
+              { label: 'Vertices', value: `${verts.length} Corners` },
+            ],
+          });
+        }}
+      >
+        <meshStandardMaterial color="#cbd5e1" roughness={0.92} metalness={0.05} />
+      </mesh>
+
+      {/* Perimeter Columns, Base Plates & Subsurface Footings */}
+      {specs.hasPrimarySteel !== false &&
+        columns.map((col, idx) => (
+          <group key={`irreg_col_${idx}`} position={[col.x, 0, col.z]}>
+            <mesh position={[0, col.hTop / 2, 0]} castShadow receiveShadow>
+              <boxGeometry args={[0.26, col.hTop, 0.26]} />
+              <meshStandardMaterial color="#475569" roughness={0.5} metalness={0.75} />
+            </mesh>
+            <mesh position={[0, 0.03, 0]}>
+              <boxGeometry args={[0.42, 0.06, 0.42]} />
+              <meshStandardMaterial color="#1e293b" roughness={0.5} metalness={0.85} />
+            </mesh>
+            <mesh position={[0, -(fDepth - 0.3) / 2 - 0.05, 0]}>
+              <boxGeometry args={[0.6, fDepth - 0.3, 0.6]} />
+              <meshStandardMaterial color="#94a3b8" roughness={0.9} transparent opacity={0.6} />
+            </mesh>
+            <mesh position={[0, -(fDepth - 0.3) - 0.15 - 0.05, 0]}>
+              <boxGeometry args={[1.2, 0.3, 1.2]} />
+              <meshStandardMaterial color="#64748b" roughness={0.9} transparent opacity={0.8} />
+            </mesh>
+          </group>
+        ))}
+
+      {/* Portal Roof Rafters & Roof Purlins */}
+      {rafterSpans.map((rf, rIdx) => {
+        const dx = rf.x1 - rf.x0;
+        const dy = rf.y1 - rf.y0;
+        const rLen = Math.hypot(dx, dy);
+        if (rLen < 0.2) return null;
+        return (
+          <mesh
+            key={`irreg_rafter_${rIdx}`}
+            position={[(rf.x0 + rf.x1) / 2, (rf.y0 + rf.y1) / 2, rf.z]}
+            rotation={[0, 0, Math.atan2(dy, dx)]}
+            castShadow
+          >
+            <boxGeometry args={[rLen, 0.24, 0.18]} />
+            <meshStandardMaterial color="#334155" roughness={0.48} metalness={0.78} />
+          </mesh>
+        );
+      })}
+      {purlinRuns.map((pr, pIdx) => (
+        <mesh
+          key={`irreg_purlin_${pIdx}`}
+          position={[pr.x, pr.y, (pr.zStart + pr.zEnd) / 2]}
+          rotation={[0, 0, pr.rotZ]}
+          receiveShadow
+        >
+          <boxGeometry args={[0.10, 0.14, pr.zEnd - pr.zStart]} />
+          <meshStandardMaterial color="#64748b" roughness={0.5} metalness={0.75} />
+        </mesh>
+      ))}
+
+      {/* Perimeter Edges: Girts, Corrugated Wall Sheets (Exact Gable/Curved Tops + Girt-Aligned Split), Mitered Corners, Piecewise Gable Trims & Concealed Screws */}
+      {edges.map((edge) => {
+        const edgeOpenings = edgeOpeningsMap.get(edge.idx) || [];
+        const isGateEdge = gateEdgeAssignment?.edgeIdx === edge.idx;
+        const gateInfo = isGateEdge ? gateEdgeAssignment : null;
+        const numCols = Math.max(1, Math.ceil(edge.len / wallEffWidth - 0.001));
+        const maxEdgeH = edge.hMax;
+
+        // Exact world-roof top height at any coordinate s along this edge (accurately follows gable ridge peak & curved arch!)
+        const getEdgeTopY = (s: number) => {
+          const frac = Math.max(0, Math.min(1, s / Math.max(0.001, edge.len)));
+          const wx = edge.a.x + frac * (edge.b.x - edge.a.x);
+          return getIrregWallTopY(wx);
+        };
+
+        // Piecewise top-edge segments (splitting strictly at x=0 ridge crossing on gable roofs, or 12 smooth segments on curved roofs)
+        const topEdgeBreaks: number[] = [0];
+        if (specs.roofType === 'Curved' && Math.abs(edge.b.x - edge.a.x) > 0.15) {
+          const archSegs = 12;
+          for (let k = 1; k < archSegs; k++) topEdgeBreaks.push((k / archSegs) * edge.len);
+        } else if (specs.roofType !== 'Single Slope') {
+          const dxE = edge.b.x - edge.a.x;
+          if (Math.abs(dxE) > 0.05) {
+            const tRidge = (0 - edge.a.x) / dxE;
+            if (tRidge > 0.02 && tRidge < 0.98) {
+              topEdgeBreaks.push(tRidge * edge.len);
+            }
+          }
+        }
+        topEdgeBreaks.push(edge.len);
+
+        // Compute girt elevations climbing all the way into gable peaks / curved arches
+        const girtYs: number[] = [0.05];
+        const maxGirtRuns = Math.ceil(maxEdgeH / girtSpacing);
+        for (let p = 1; p <= maxGirtRuns; p++) {
+          const py = p * girtSpacing;
+          if (isTruss && p === maxGirtRuns) continue;
+          if (py <= maxEdgeH - 0.15) girtYs.push(py);
+        }
+
+        // Helper to compute exact active s-span [sMin, sMax] along this edge where wall height >= py + margin
+        const getGirtHorizontalSpan = (py: number): [number, number] | null => {
+          const samples = 48;
+          let first = -1;
+          let last = -1;
+          for (let k = 0; k <= samples; k++) {
+            const sVal = (k / samples) * edge.len;
+            if (getEdgeTopY(sVal) >= py + 0.12) {
+              if (first < 0) first = sVal;
+              last = sVal;
+            }
+          }
+          if (first < 0 || last - first < 0.18) return null;
+          return [Math.max(0.04, first), Math.min(edge.len - 0.04, last)];
+        };
+
+        // Helper to subtract openings from an interval [sMin, sMax] along this edge at height py
+        const getClearEdgeIntervals = (sMin: number, sMax: number, py: number, isBaseTrim = false): [number, number][] => {
+          const blocked: [number, number][] = [];
+          if (gateInfo && (isBaseTrim || py - 0.075 <= gateInfo.gateHeight)) {
+            blocked.push([gateInfo.gateStart - (isBaseTrim ? 0.09 : 0), gateInfo.gateEnd + (isBaseTrim ? 0.09 : 0)]);
+          }
+          if (!isBaseTrim) {
+            edgeOpenings.forEach((o) => {
+              if (o.type === 'louver') {
+                if (py > o.yMin + 0.22 && py < o.yMax - 0.22) {
+                  blocked.push([o.sStart, o.sStart + o.width]);
+                }
+              } else if (py + 0.075 > o.yMin && py - 0.075 < o.yMax) {
+                blocked.push([o.sStart, o.sStart + o.width]);
+              }
+            });
+          }
+          if (blocked.length === 0) return [[sMin, sMax]];
+          const sorted = blocked
+            .map(([a, b]) => [Math.max(sMin, a), Math.min(sMax, b)] as [number, number])
+            .filter(([a, b]) => b > a + 0.005)
+            .sort((a, b) => a[0] - b[0]);
+          const out: [number, number][] = [];
+          let cur = sMin;
+          for (const [b0, b1] of sorted) {
+            if (b0 > cur + 0.03) out.push([cur, b0]);
+            cur = Math.max(cur, b1);
+          }
+          if (sMax > cur + 0.03) out.push([cur, sMax]);
+          return out;
+        };
+
+        // Group SD screws along this edge by resolved sheet hex color (strictly concealing fasteners in corner & gable flashing!)
+        const edgeScrewsByColor = new Map<string, [number, number, number][]>();
+        const pushEdgeScrew = (hex: string, pos: [number, number, number]) => {
+          const k = normalizeHexColor(hex);
+          let arr = edgeScrewsByColor.get(k);
+          if (!arr) {
+            arr = [];
+            edgeScrewsByColor.set(k, arr);
+          }
+          arr.push(pos);
+        };
+
+        const pitchW = (wallProfile === '6v Profile' || wallProfile === '7v Profile') ? 0.198 : 0.076;
+        // Seat EPDM washer cleanly on wall valley face (z = 0.011) with threaded steel shank piercing inward into girt
+        const screwZOut = 0.011;
+        const hasCornerFlashEdge = specs.hasWalls !== false && specs.hasCornerFlashing !== false;
+        const hasGableFlashEdge = specs.hasRoof !== false && specs.hasGables !== false && !edge.isDrainingEave;
+        const cornerCoverEdge = 0.225;
+        const gableSkirtCoverEdge = 0.24;
+
+        return (
+          <group
+            key={`irreg_edge_grp_${edge.idx}`}
+            position={[edge.a.x, 0, edge.a.y]}
+            rotation={[0, edge.angleY, 0]}
+          >
+            {/* Horizontal Wall Girts along edge (climbing into gable peaks & curved arches; cut cleanly around openings) */}
+            {specs.hasGirts !== false &&
+              specs.hasSecondarySteel !== false &&
+              girtYs.map((py, gIdx) => {
+                const span = getGirtHorizontalSpan(py);
+                if (!span) return null;
+                const clearSegs = getClearEdgeIntervals(span[0], span[1], py, false);
+                return clearSegs.map(([a0, a1], sIdx) => (
+                  <mesh
+                    key={`irreg_girt_${edge.idx}_${gIdx}_${sIdx}`}
+                    position={[(a0 + a1) / 2, py, -0.09]}
+                    castShadow
+                  >
+                    <boxGeometry args={[a1 - a0, 0.14, 0.16]} />
+                    <meshStandardMaterial color="#64748b" roughness={0.5} metalness={0.75} />
+                  </mesh>
+                ));
+              })}
+
+            {/* Corrugated Profile Wall Cladding Columns (exact gable/curved top profile + girt-aligned split + openings) */}
+            {!framingOnly &&
+              specs.hasWalls !== false &&
+              Array.from({ length: numCols }).map((_, colIdx) => {
+                const sStart = colIdx * wallEffWidth;
+                const colW = Math.min(wallEffWidth, edge.len - sStart);
+                if (colW < 0.02) return null;
+                const getColTopY = (localX: number) => getEdgeTopY(sStart + localX);
+                const colMaxH = Math.max(getColTopY(0), getColTopY(colW * 0.5), getColTopY(colW));
+                const vertSegs = getWallColumnVerticalSegments(colMaxH, uniformBotH, 6.0, girtSpacing);
+                const colOpenings = edgeOpenings.filter((o) => o.colIdx === colIdx);
+                const isGateCol = !!(gateInfo && colIdx >= gateInfo.startCol && colIdx <= gateInfo.endCol);
+
+                // Collect color-matched SD screws along every girt on this column (concealed inside corner & gable flashing!)
+                if (specs.hasSDScrews !== false) {
+                  const screwOffsets: number[] = [];
+                  if (wallProfile === '6v Profile' || wallProfile === '7v Profile') {
+                    const numPeaks = wallProfile === '7v Profile' ? 7 : 6;
+                    for (let k = 0; k < numPeaks - 1; k += 2) {
+                      const xv = 0.022813 + k * 0.198 + 0.099;
+                      if (xv < colW - 0.02) screwOffsets.push(xv);
+                    }
+                  } else {
+                    const maxW = Math.floor(colW / pitchW);
+                    for (let k = 0; k < maxW; k += 4) {
+                      const xv = (k + 1.5) * pitchW;
+                      if (xv < colW - 0.02) screwOffsets.push(xv);
+                    }
+                  }
+                  girtYs.forEach((py) => {
+                    if (isGateCol && gateInfo && py <= gateInfo.gateHeight + 0.04) return;
+                    if (colOpenings.some((o) => py >= o.yMin - 0.04 && py <= o.yMax + 0.04)) return;
+                    let segIdx = 0;
+                    for (let s = vertSegs.length - 1; s >= 0; s--) {
+                      if (py >= vertSegs[s].yMin - 0.055 && py <= vertSegs[s].yMax + 0.055) {
+                        segIdx = s;
+                        break;
+                      }
+                    }
+                    const pKey = `irreg_e${edge.idx}_wall_${edge.sideCode}_${colIdx}_${segIdx}`;
+                    const cHex = getPanelColor(pKey, wallColor, 'wall', specs, panelColors);
+                    screwOffsets.forEach((xv) => {
+                      const sCoord = sStart + xv;
+                      if (hasCornerFlashEdge && (sCoord <= cornerCoverEdge || sCoord >= edge.len - cornerCoverEdge)) return;
+                      const topAtScrew = getEdgeTopY(sCoord);
+                      if (py > topAtScrew - (hasGableFlashEdge ? gableSkirtCoverEdge : 0.08)) return;
+                      pushEdgeScrew(cHex, [sCoord, py, screwZOut]);
+                    });
+                  });
+                }
+
+                return (
+                  <group key={`irreg_col_sheet_${edge.idx}_${colIdx}`} position={[sStart, 0, 0.01]}>
+                    {vertSegs.map((seg, segIdx) => {
+                      const pKey = `irreg_e${edge.idx}_wall_${edge.sideCode}_${colIdx}_${segIdx}`;
+                      const resolvedHex = getPanelColor(pKey, wallColor, 'wall', specs, panelColors);
+                      const lapOutZ = segIdx > 0 ? 0.003 : 0;
+                      const segY0 = segIdx > 0 ? Math.max(0, seg.yMin - 0.05) : seg.yMin;
+                      const segY1 = segIdx < vertSegs.length - 1 ? seg.yMax + 0.04 : seg.yMax;
+
+                      // Vertical sub-intervals excluding gate and window/louver cutouts in this column
+                      const yBlocked: [number, number][] = [];
+                      if (isGateCol && gateInfo) yBlocked.push([0, gateInfo.gateHeight]);
+                      colOpenings.forEach((o) => yBlocked.push([o.yMin, o.yMax]));
+                      yBlocked.sort((a, b) => a[0] - b[0]);
+
+                      const yIntervals: [number, number][] = [];
+                      let curY = segY0;
+                      for (const [by0, by1] of yBlocked) {
+                        if (by1 <= curY || by0 >= segY1) continue;
+                        if (by0 > curY + 0.02) yIntervals.push([curY, Math.min(segY1, by0)]);
+                        curY = Math.max(curY, by1);
+                      }
+                      if (segY1 > curY + 0.02) yIntervals.push([curY, segY1]);
+
+                      return (
+                        <group key={`${pKey}_grp`} position={[0, 0, lapOutZ]}>
+                          {yIntervals.map(([ya, yb], yIdx) => {
+                            const topL = Math.min(yb, getColTopY(0));
+                            const topMid = Math.min(yb, getColTopY(colW * 0.5));
+                            const topR = Math.min(yb, getColTopY(colW));
+                            const cutMaxH = Math.max(0.05, Math.max(topL, topMid, topR) - ya);
+                            const cutMinH = Math.max(0.05, Math.min(topL, topR) - ya);
+                            const isSlopedTop = Math.abs(topL - topR) > 0.04;
+                            const isTrimmedW = colW < wallEffWidth - 0.015;
+                            const wallWidthSpec = isTrimmedW
+                              ? `${Math.round(colW * 1000)} mm trimmed (std ${Math.round(wallEffWidth * 1000)} mm)`
+                              : `${Math.round(wallEffWidth * 1000)} mm cover`;
+                            const thicknessSpec =
+                              specs.highWindVelocity || specs.snowLoad
+                                ? '0.60 – 0.65 mm (Reinforced Heavy Gauge)'
+                                : '0.47 – 0.50 mm (Color Coated Galvalume)';
+                            return (
+                              <IrregularCorrugatedWallSheet
+                                key={`${pKey}_${yIdx}`}
+                                wSub={colW}
+                                yMin={ya}
+                                yMax={yb}
+                                getTopYAtLocalX={getColTopY}
+                                profileType={wallProfile}
+                                xOffset={sStart}
+                                colorHex={resolvedHex}
+                                hasInsulation={specs.hasInsulation !== false}
+                                panelKey={pKey}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSelectProduct?.({
+                                    id: pKey,
+                                    title: 'Wall Cladding Profile Sheet',
+                                    category: 'Wall Sheet',
+                                    subtitle: `${boundary.label} • Edge #${edge.idx + 1} Col #${colIdx + 1}`,
+                                    panelKey: pKey,
+                                    panelType: 'wall',
+                                    specColorKey: 'wallColor',
+                                    defaultColor: wallColor,
+                                    specsList: [
+                                      { label: 'Sheet Profile', value: wallProfile },
+                                      { label: 'Cover Width', value: wallWidthSpec },
+                                      { label: 'Cut Height / Length', value: fmtLen(cutMaxH) },
+                                      ...(isSlopedTop
+                                        ? [{ label: 'Sloped Cut Range', value: `${fmtLen(cutMinH)} – ${fmtLen(cutMaxH)}` }]
+                                        : []),
+                                      { label: 'Sheet Thickness', value: thicknessSpec },
+                                      { label: 'Interior Finish', value: 'RAL 7035 Light Grey Backer Coat' },
+                                      { label: 'Insulation', value: specs.hasInsulation !== false ? 'Silver Air Bubble Foil Insulation' : 'None' },
+                                      { label: 'Boundary Mode', value: boundary.label },
+                                    ],
+                                  });
+                                }}
+                              />
+                            );
+                          })}
+                        </group>
+                      );
+                    })}
+                  </group>
+                );
+              })}
+
+            {/* Instanced Color-Matched 3D Threaded Wall SD Screws + PVC Caps for this edge */}
+            {!framingOnly &&
+              specs.hasWalls !== false &&
+              specs.hasSDScrews !== false &&
+              Array.from(edgeScrewsByColor.entries()).map(([hex, positions]) => (
+                <SDScrewInstances
+                  key={`irreg_sd_${edge.idx}_${hex}`}
+                  positions={positions}
+                  geometry={wallScrewGeo}
+                  material={resources.getSDScrewMaterials(hasSDCaps, hex)}
+                />
+              ))}
+
+            {/* Rolling Shutter + Crimped Profile Canopy (if assigned to this edge) */}
+            {!framingOnly &&
+              specs.hasWalls !== false &&
+              gateInfo && (() => {
+                const gw = gateInfo.gateWidth;
+                const gh = gateInfo.gateHeight;
+                const hoodH = 0.34;
+                const hoodD = 0.34;
+                const gateCanopyDims = getRollingShutterCanopyDims(gh, h);
+                const cMinX = Math.max(-gateInfo.centerS + 0.02, -gw / 2 - gateCanopyDims.sideMargin);
+                const cMaxX = Math.min(edge.len - gateInfo.centerS - 0.02, gw / 2 + gateCanopyDims.sideMargin);
+                const gateSheets: CrimpedSheetColumnSpec[] = [];
+                let curC = cMinX;
+                while (curC < cMaxX - 0.002) {
+                  const segW = Math.min(wallEffWidth, cMaxX - curC);
+                  gateSheets.push({
+                    localXStart: curC,
+                    width: segW,
+                    xOffset: gateInfo.centerS + curC,
+                    mirrorX: false,
+                  });
+                  curC += segW;
+                }
+                const gateCanopyW = Math.max(0.2, cMaxX - cMinX);
+                const gateCanopyCenterX = (cMinX + cMaxX) / 2;
+                const gateBracketPositions =
+                  gateCanopyW > 3.6
+                    ? [cMinX + 0.08, cMinX + gateCanopyW / 3, cMinX + (2 * gateCanopyW) / 3, cMaxX - 0.08]
+                    : gateCanopyW > 2.2
+                    ? [cMinX + 0.08, gateCanopyCenterX, cMaxX - 0.08]
+                    : [cMinX + 0.08, cMaxX - 0.08];
+                return (
+                  <group position={[gateInfo.centerS, 0, 0.01]}>
+                    {/* Guide Side Channels */}
+                    <mesh position={[-gw / 2 - 0.04, gh / 2, 0.05]} castShadow>
+                      <boxGeometry args={[0.08, gh, 0.12]} />
+                      <meshStandardMaterial color="#1e293b" roughness={0.5} metalness={0.7} />
+                    </mesh>
+                    <mesh position={[gw / 2 + 0.04, gh / 2, 0.05]} castShadow>
+                      <boxGeometry args={[0.08, gh, 0.12]} />
+                      <meshStandardMaterial color="#1e293b" roughness={0.5} metalness={0.7} />
+                    </mesh>
+                    {/* Rolling Shutter Hood Box */}
+                    <mesh position={[0, gh + hoodH / 2, hoodD / 2]} castShadow>
+                      <boxGeometry args={[gw + 0.2, hoodH, hoodD]} />
+                      <meshStandardMaterial color="#0f172a" roughness={0.45} metalness={0.75} />
+                    </mesh>
+                    {/* Corrugated Galvanized Shutter Curtain */}
+                    <mesh position={[0, gh / 2, 0.03]} castShadow receiveShadow>
+                      <boxGeometry args={[gw, gh, 0.04]} />
+                      <meshStandardMaterial
+                        map={resources.shutterTex.map}
+                        bumpMap={resources.shutterTex.bumpMap}
+                        bumpScale={0.015}
+                        color="#94a3b8"
+                        roughness={0.4}
+                        metalness={0.65}
+                      />
+                    </mesh>
+                    {/* Rolling Shutter Crimped Profile Canopy */}
+                    {specs.hasCrimpedSheets !== false && (
+                      <group position={[0, gh + hoodH + 0.045, 0]}>
+                        <CrimpedProfileCanopy
+                          sheets={gateSheets}
+                          totalWidth={gateCanopyW}
+                          centerX={gateCanopyCenterX}
+                          profileType={wallProfile}
+                          radius={gateCanopyDims.noseRadius}
+                          straightZ={gateCanopyDims.straightZ}
+                          slopeAngle={gateCanopyDims.slopeAngle}
+                          colorHex={crimpedColor}
+                          bracketPositions={gateBracketPositions}
+                        />
+                      </group>
+                    )}
+                  </group>
+                );
+              })()}
+
+            {/* Windows (+ Window Profile Canopies) & 1680mm Girt-Mounted Polycarbonate Louvers on this edge */}
+            {!framingOnly &&
+              specs.hasWalls !== false &&
+              edgeOpenings.map((o, oIdx) => {
+                const centerS = o.sStart + o.width / 2;
+                if (o.type === 'louver') {
+                  const colH = Math.max(getEdgeTopY(o.sStart), getEdgeTopY(o.sStart + o.width));
+                  const segs = getWallColumnVerticalSegments(colH, uniformBotH, 6.0, girtSpacing);
+                  const pickSeg = (yq: number) => {
+                    for (let s = segs.length - 1; s >= 0; s--) {
+                      if (yq >= segs[s].yMin - 0.02 && yq <= segs[s].yMax + 0.02) return s;
+                    }
+                    return 0;
+                  };
+                  const loHex = getPanelColor(`irreg_e${edge.idx}_wall_${edge.sideCode}_${o.colIdx}_${pickSeg(o.yMin - 0.05)}`, wallColor, 'wall', specs, panelColors);
+                  const upHex = getPanelColor(`irreg_e${edge.idx}_wall_${edge.sideCode}_${o.colIdx}_${pickSeg(o.yMax + 0.05)}`, wallColor, 'wall', specs, panelColors);
+                  return (
+                    <PolycarbonateLouver
+                      key={`irreg_louver_${edge.idx}_${oIdx}`}
+                      keyStr={`irreg_louver_${edge.idx}_${oIdx}`}
+                      position={[centerS, o.centerY, 0.01]}
+                      rotation={[0, 0, 0]}
+                      width={o.width}
+                      height={o.height}
+                      wallProfile={wallProfile}
+                      xOffset={o.sStart}
+                      mirrorX={false}
+                      upperSheetColor={upHex}
+                      lowerSheetColor={loHex}
+                      specs={specs}
+                    />
+                  );
+                }
+                const winCanopyDims = getWindowCanopyDims(o.height, h, o.centerY + o.height / 2);
+                const wMinX = Math.max(-centerS + 0.02, -o.width / 2 - winCanopyDims.sideMargin);
+                const wMaxX = Math.min(edge.len - centerS - 0.02, o.width / 2 + winCanopyDims.sideMargin);
+                const winSheets: CrimpedSheetColumnSpec[] = [];
+                let curW = wMinX;
+                while (curW < wMaxX - 0.002) {
+                  const segW = Math.min(wallEffWidth, wMaxX - curW);
+                  winSheets.push({
+                    localXStart: curW,
+                    width: segW,
+                    xOffset: centerS + curW,
+                    mirrorX: false,
+                  });
+                  curW += segW;
+                }
+                const winCanopyW = Math.max(0.2, wMaxX - wMinX);
+                const winCanopyCenterX = (wMinX + wMaxX) / 2;
+                const winBracketPositions =
+                  winCanopyW > 2.2
+                    ? [wMinX + 0.06, winCanopyCenterX, wMaxX - 0.06]
+                    : [wMinX + 0.06, wMaxX - 0.06];
+                return (
+                  <group
+                    key={`irreg_win_${edge.idx}_${oIdx}`}
+                    position={[centerS, o.centerY, 0.015]}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectProduct?.({
+                        id: `irreg_win_${edge.idx}_${oIdx}`,
+                        title: 'Industrial Aluminum Sliding Window',
+                        category: 'Accessory',
+                        subtitle: `Bay-Centered Wall Opening (1.0 m Sill)`,
+                        specColorKey: specs.hasCrimpedSheets !== false ? 'crimpedSheetsColor' : undefined,
+                        defaultColor: crimpedColor,
+                        specsList: [
+                          { label: 'Opening Width', value: fmtLen(o.width) },
+                          { label: 'Opening Height', value: fmtLen(o.height) },
+                          { label: 'Sill Elevation', value: fmtLen(Math.max(0, o.centerY - o.height / 2)) },
+                          { label: 'Frame', value: '2-Track Powder-Coated Aluminum Sliding Sash + J-Flashing' },
+                          { label: 'Glazing', value: '5 mm Tinted Tempered Float Glass' },
+                          {
+                            label: 'Weather Canopy',
+                            value:
+                              specs.hasCrimpedSheets !== false
+                                ? `${wallProfile} Sloped Crimped Canopy (${fmtLen(winCanopyW)} span × ${fmtLen(winCanopyDims.projection)} projection)`
+                                : 'None',
+                          },
+                        ],
+                      });
+                    }}
+                  >
+                    <IndustrialSlidingWindow width={o.width} height={o.height} trimColor={wallColor} />
+                    {/* Window Profile Canopy seated cleanly above window head trim */}
+                    {specs.hasCrimpedSheets !== false && (
+                      <group position={[0, o.height / 2 + 0.055, -0.005]}>
+                        <CrimpedProfileCanopy
+                          sheets={winSheets}
+                          totalWidth={winCanopyW}
+                          centerX={winCanopyCenterX}
+                          profileType={wallProfile}
+                          radius={winCanopyDims.noseRadius}
+                          straightZ={winCanopyDims.straightZ}
+                          slopeAngle={winCanopyDims.slopeAngle}
+                          colorHex={crimpedColor}
+                          bracketPositions={winBracketPositions}
+                        />
+                      </group>
+                    )}
+                  </group>
+                );
+              })}
+
+            {/* Base Drip Trim along edge (RAL 7035 back & underside + color-matched 3D SD screws; cut out across shutter doorway) */}
+            {!framingOnly &&
+              specs.hasWalls !== false &&
+              specs.hasEndFlashing !== false &&
+              getClearEdgeIntervals(0, edge.len, 0.04, true).map(([b0, b1], bIdx) => {
+                const segLen = b1 - b0;
+                const trimScrewPts: [number, number, number][] = [];
+                if (specs.hasSDScrews !== false && segLen > 0.45) {
+                  const margin = 0.25;
+                  const span = Math.max(0.01, segLen - 2 * margin);
+                  const count = Math.max(2, Math.round(span / 1.05) + 1);
+                  for (let k = 0; k < count; k++) {
+                    const sc = b0 + margin + (count > 1 ? (k / (count - 1)) * span : span / 2);
+                    trimScrewPts.push([sc, 0.04, wallOuterOffset + 0.032]);
+                  }
+                }
+                return (
+                  <group key={`irreg_base_${edge.idx}_${bIdx}`}>
+                    <mesh
+                      position={[(b0 + b1) / 2, 0.04, wallOuterOffset + 0.01]}
+                      material={resources.getAccessoryBoxMaterials(baseTrimColor, [3, 5], 0.6, 0.25)}
+                      receiveShadow
+                    >
+                      <boxGeometry args={[segLen + 0.02, 0.08, 0.045]} />
+                    </mesh>
+                    {specs.hasSDScrews !== false && trimScrewPts.length > 0 && (
+                      <SDScrewInstances
+                        positions={trimScrewPts}
+                        geometry={wallScrewGeo}
+                        material={resources.getSDScrewMaterials(hasSDCaps, baseTrimColor)}
+                      />
+                    )}
+                  </group>
+                );
+              })}
+
+            {/* Mitered Corner Flashing Wings flush along both ends of this wall (exact miter intersection + RAL 7035 back + visible girt-pitch SD screws!) */}
+            {!framingOnly && hasCornerFlashEdge && (() => {
+              const cExt = edgeCornerExt.get(edge.idx) || { extA: 0, extB: 0 };
+              const wingLenA = 0.20 + cExt.extA;
+              const wingLenB = 0.20 + cExt.extB;
+              const wingHA = Math.max(0.2, Math.min(edge.hA, getEdgeTopY(Math.min(edge.len, 0.20))));
+              const wingHB = Math.max(0.2, Math.min(edge.hB, getEdgeTopY(Math.max(0, edge.len - 0.20))));
+              const cornerWingMats = resources.getAccessoryBoxMaterials(cornerColor, [5], 0.62, 0.25);
+              const cornerScrewPts: [number, number, number][] = [];
+              if (specs.hasSDScrews !== false) {
+                const pushWingScrews = (sPos: number, maxH: number) => {
+                  const limitY = maxH - 0.28;
+                  if (limitY < 0.2) return;
+                  const ys: number[] = [0.14];
+                  for (let py = girtSpacing; py <= limitY; py += girtSpacing) ys.push(py);
+                  if (ys[ys.length - 1] < limitY - 0.45) ys.push(limitY);
+                  ys.forEach((py) => cornerScrewPts.push([sPos, py, wallOuterOffset + 0.0145]));
+                };
+                pushWingScrews(0.11, wingHA);
+                pushWingScrews(edge.len - 0.11, wingHB);
+              }
+              return (
+                <>
+                  <mesh
+                    position={[0.10 - cExt.extA / 2, wingHA / 2, wallOuterOffset + 0.008]}
+                    material={cornerWingMats}
+                    castShadow
+                    receiveShadow
+                  >
+                    <boxGeometry args={[wingLenA, wingHA, 0.014]} />
+                  </mesh>
+                  <mesh
+                    position={[edge.len - 0.10 + cExt.extB / 2, wingHB / 2, wallOuterOffset + 0.008]}
+                    material={cornerWingMats}
+                    castShadow
+                    receiveShadow
+                  >
+                    <boxGeometry args={[wingLenB, wingHB, 0.014]} />
+                  </mesh>
+                  {specs.hasSDScrews !== false && cornerScrewPts.length > 0 && (
+                    <SDScrewInstances
+                      positions={cornerScrewPts}
+                      geometry={wallScrewGeo}
+                      material={resources.getSDScrewMaterials(hasSDCaps, cornerColor)}
+                    />
+                  )}
+                </>
+              );
+            })()}
+
+            {/* Piecewise-Exact L-Section Gable / Rake Flashing (slope-tilted return flange + RAL 7035 interior + visible 3D SD screws!) */}
+            {!framingOnly &&
+              hasGableFlashEdge &&
+              topEdgeBreaks.slice(0, -1).map((s0, segI) => {
+                const s1 = topEdgeBreaks[segI + 1];
+                const y0 = getEdgeTopY(s0) + 0.045;
+                const y1 = getEdgeTopY(s1) + 0.045;
+                const segLen = Math.hypot(s1 - s0, y1 - y0);
+                const segAng = Math.atan2(y1 - y0, s1 - s0);
+                const cx = (s0 + s1) / 2;
+                const cy = (y0 + y1) / 2;
+                // Compute true inward roof slope perpendicular to this edge (critical on diagonal/chamfered boundaries!)
+                const fracMid = Math.max(0, Math.min(1, cx / Math.max(0.001, edge.len)));
+                const wxEdge = edge.a.x + fracMid * (edge.b.x - edge.a.x);
+                const wxIn = wxEdge - edge.nx * 0.25;
+                const dyInward = getIrregWallTopY(wxIn) - getIrregWallTopY(wxEdge);
+                const flangeTiltX = Math.atan2(dyInward, 0.25);
+                const flangeDepth = Math.hypot(0.25, dyInward);
+                const fasciaMats = resources.getAccessoryBoxMaterials(gableColor, [5], 0.62, 0.25);
+                const flangeMats = resources.getAccessoryBoxMaterials(gableColor, [3], 0.62, 0.25);
+
+                const fasciaScrewPts: [number, number, number][] = [];
+                const flangeScrewPts: [number, number, number][] = [];
+                const flangeScrewRots: [number, number, number][] = [];
+                if (specs.hasSDScrews !== false && segLen > 0.35) {
+                  const margin = Math.min(0.20, segLen * 0.15);
+                  const span = Math.max(0.01, segLen - 2 * margin);
+                  const count = Math.max(2, Math.round(span / 0.95) + 1);
+                  const flangeTopY = 0.012 + dyInward * 0.5 + 0.0085 * Math.cos(flangeTiltX);
+                  const flangeTopZ = -0.12 - 0.0085 * Math.sin(flangeTiltX);
+                  for (let k = 0; k < count; k++) {
+                    const sx = -segLen / 2 + margin + (count > 1 ? (k / (count - 1)) * span : span / 2);
+                    fasciaScrewPts.push([sx, -0.115, 0.0075]);
+                    flangeScrewPts.push([sx, flangeTopY, flangeTopZ]);
+                    flangeScrewRots.push([flangeTiltX, 0, 0]);
+                  }
+                }
+                const gableScrewMat = specs.hasSDScrews !== false ? resources.getSDScrewMaterials(hasSDCaps, gableColor) : null;
+
+                return (
+                  <group key={`irreg_gable_${edge.idx}_${segI}`} position={[cx, cy, wallOuterOffset + 0.012]} rotation={[0, 0, segAng]}>
+                    {/* Downward 250mm fascia skirt concealing top wall cladding & fasteners (RAL 7035 back) */}
+                    <mesh position={[0, -0.115, 0]} material={fasciaMats} castShadow receiveShadow>
+                      <boxGeometry args={[segLen + 0.06, 0.25, 0.016]} />
+                    </mesh>
+                    {/* Inward 250mm roof return flange pitched precisely onto roof surface (RAL 7035 underside) */}
+                    <mesh
+                      position={[0, 0.012 + dyInward * 0.5, -0.12]}
+                      rotation={[flangeTiltX, 0, 0]}
+                      material={flangeMats}
+                      castShadow
+                      receiveShadow
+                    >
+                      <boxGeometry args={[segLen + 0.06, 0.018, flangeDepth]} />
+                    </mesh>
+                    {specs.hasSDScrews !== false && gableScrewMat && fasciaScrewPts.length > 0 && (
+                      <>
+                        <SDScrewInstances positions={fasciaScrewPts} geometry={wallScrewGeo} material={gableScrewMat} />
+                        <SDScrewInstances
+                          positions={flangeScrewPts}
+                          rotations={flangeScrewRots}
+                          geometry={roofScrewGeoY}
+                          material={gableScrewMat}
+                        />
+                      </>
+                    )}
+                  </group>
+                );
+              })}
+
+            {/* Piecewise-Exact Top Perimeter Eave / Rake Beam */}
+            {specs.hasPrimarySteel !== false &&
+              topEdgeBreaks.slice(0, -1).map((s0, segI) => {
+                const s1 = topEdgeBreaks[segI + 1];
+                const y0 = getEdgeTopY(s0) - 0.14;
+                const y1 = getEdgeTopY(s1) - 0.14;
+                const segLen = Math.hypot(s1 - s0, y1 - y0);
+                const segAng = Math.atan2(y1 - y0, s1 - s0);
+                return (
+                  <mesh
+                    key={`irreg_topbeam_${edge.idx}_${segI}`}
+                    position={[(s0 + s1) / 2, (y0 + y1) / 2, -0.10]}
+                    rotation={[0, 0, segAng]}
+                    castShadow
+                  >
+                    <boxGeometry args={[segLen, 0.20, 0.16]} />
+                    <meshStandardMaterial color="#334155" roughness={0.45} metalness={0.8} />
+                  </mesh>
+                );
+              })}
+          </group>
+        );
+      })}
+
+      {/* Corrugated Profile Roof Sheets (with Dual Finish, Polycarbonate Skylights, Insulation, Snow & Exact Tap Cut Lengths) */}
+      {!framingOnly &&
+        specs.hasRoof !== false &&
+        roofStrips.map((st) => {
+          const isTapered = Math.abs(st.cutLengthM - st.minEdgeLengthM) > 0.04;
+          const isTrimmedW = st.coverWidthM < roofEffWidth - 0.015;
+          const coverWidthVal = isTrimmedW
+            ? `${Math.round(st.coverWidthM * 1000)} mm trimmed (std ${Math.round(roofEffWidth * 1000)} mm)`
+            : `${Math.round(roofEffWidth * 1000)} mm cover`;
+          const roofThickVal = st.isSkylight
+            ? '2.0 mm UV-Stabilized Polycarbonate'
+            : specs.highWindVelocity || specs.snowLoad
+            ? '0.60 – 0.65 mm (Reinforced Heavy Gauge)'
+            : '0.47 – 0.50 mm (Color Coated Galvalume)';
+          return (
+            <IrregularCorrugatedRoofStrip
+              key={st.key}
+              z0={st.z0}
+              z1={st.z1}
+              zPhaseOffset={st.zPhaseOffset}
+              xStart0={st.xStart0}
+              xEnd0={st.xEnd0}
+              xStart1={st.xStart1}
+              xEnd1={st.xEnd1}
+              roofProfile={roofProfile}
+              roofType={specs.roofType}
+              roofSlope={specs.roofSlope}
+              eaveHeight={h}
+              buildingWidth={w}
+              purlinOffset={purlinOffset}
+              colorHex={st.colorHex}
+              isSkylight={st.isSkylight}
+              hasInsulation={specs.hasInsulation !== false}
+              isSnow={weatherType === 'snow'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectProduct?.({
+                  id: st.panelKey,
+                  title: st.isSkylight
+                    ? 'Polycarbonate Skylight Sheet'
+                    : st.isVentSheet
+                    ? 'Turbo Vent Base Roof Sheet'
+                    : 'Roof Profile Sheet',
+                  category: 'Roof Sheet',
+                  subtitle: `${boundary.label} • Col #${st.colIdx + 1}`,
+                  panelKey: st.isSkylight ? undefined : st.panelKey,
+                  panelType: 'roof',
+                  specColorKey: st.isSkylight ? undefined : 'roofColor',
+                  defaultColor: roofColor,
+                  isSkylight: st.isSkylight,
+                  specsList: [
+                    { label: 'Sheet Profile', value: st.isSkylight ? `UV Polycarbonate (${roofProfile})` : roofProfile },
+                    { label: 'Cover Width', value: coverWidthVal },
+                    { label: 'Cut Length', value: fmtLen(st.cutLengthM) },
+                    ...(isTapered
+                      ? [{ label: 'Tapered Length Range', value: `${fmtLen(st.minEdgeLengthM)} – ${fmtLen(st.cutLengthM)}` }]
+                      : []),
+                    { label: 'Sheet Thickness', value: roofThickVal },
+                    { label: 'Interior Finish', value: st.isSkylight ? 'Translucent Diffused Daylight' : 'RAL 7035 Light Grey Backer Coat' },
+                    { label: 'Insulation', value: !st.isSkylight && specs.hasInsulation !== false ? 'Silver Air Bubble Foil Insulation' : 'None' },
+                    { label: 'Roof Pitch', value: `${specs.roofSlope}% (${specs.roofType})` },
+                    { label: 'Boundary Mode', value: boundary.label },
+                  ],
+                });
+              }}
+            />
+          );
+        })}
+
+      {/* Vertical Miter Crease Caps sealing convex corner flashing intersections cleanly */}
+      {!framingOnly &&
+        specs.hasWalls !== false &&
+        specs.hasCornerFlashing !== false &&
+        cornerJointCaps.map((cap, cIdx) => (
+          <mesh key={`irreg_corner_cap_${cIdx}`} position={[cap.x, cap.h / 2, cap.z]} castShadow receiveShadow>
+            <cylinderGeometry args={[0.012, 0.012, cap.h, 8]} />
+            <meshStandardMaterial color={cornerColor} roughness={0.62} metalness={0.25} />
+          </mesh>
+        ))}
+
+      {/* Color-Matched 3D Threaded Roof SD Screws (slope-normal oriented & concealed within perimeter gable flashing zones) */}
+      {!framingOnly &&
+        specs.hasRoof !== false &&
+        specs.hasSDScrews !== false &&
+        Array.from(irregRoofScrewsByColor.entries()).map(([hex, data]) => (
+          <SDScrewInstances
+            key={`irreg_roof_sd_${hex}`}
+            positions={data.positions}
+            rotations={data.rotations}
+            geometry={roofScrewGeoY}
+            material={resources.getSDScrewMaterials(hasSDCaps, hex)}
+          />
+        ))}
+
+      {/* Precision Extruded Mitered Inverted-V Ridge Cap along x = 0 inside irregular polygon (RAL 7035 underside + flush endwall reach) */}
+      {!framingOnly &&
+        ridgeZIntervals.map(([rz0, rz1], rIdx) => {
+          const rLen = rz1 - rz0;
+          if (rLen < 0.2) return null;
+          const ridgeSurf = getShedRoofSurfaceY(specs, 0);
+          const ridgeAngle =
+            specs.roofType === 'Curved'
+              ? Math.atan(((4 * ((w / 2) * ((specs.roofSlope || 10) / 100) * 1.5)) / Math.max(w, 1)) * (0.35 / Math.max(w, 1)))
+              : Math.atan((specs.roofSlope || 10) / 100);
+          const roofPeakH = roofProfile === 'Standard' ? 0.018 : 0.030;
+          const endReach = wallOuterOffset + 0.025;
+          return (
+            <IrregularRidgeCap
+              key={`irreg_ridge_${rIdx}`}
+              zStart={rz0 - endReach}
+              zLen={rLen + endReach * 2}
+              apexY={ridgeSurf.y}
+              angle={ridgeAngle}
+              peakHeight={roofPeakH}
+              colorHex={ridgeCapColor}
+              hasSDScrews={specs.hasSDScrews !== false}
+              hasSDCaps={hasSDCaps}
+            />
+          );
+        })}
+
+      {/* Spinning Turbo Ventilators cleanly nested into cut-out irregular roof sheet openings with exact rib phase lock */}
+      {!framingOnly &&
+        irregTurboVents.map((tv, tvIdx) => {
+          const baseColHex = getPanelColor(tv.basePanelKey, roofColor, 'roof', specs, panelColors);
+          const lowerHex = panelColors[tv.lowerPanelKey]
+            ? getPanelColor(tv.lowerPanelKey, roofColor, 'roof', specs, panelColors)
+            : baseColHex;
+          const upperHex = panelColors[tv.upperPanelKey]
+            ? getPanelColor(tv.upperPanelKey, roofColor, 'roof', specs, panelColors)
+            : baseColHex;
+          return (
+            <group
+              key={tv.key}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectProduct?.({
+                  id: tv.key,
+                  title: 'Wind-Driven Roof Turbo Ventilator',
+                  category: 'Accessory',
+                  subtitle: `${boundary.label} • Vent Unit #${tvIdx + 1}`,
+                  specColorKey: 'roofColor',
+                  defaultColor: roofColor,
+                  specsList: [
+                    { label: 'Throat Diameter', value: '600 mm (24 in) Stainless Steel Turbine' },
+                    { label: 'Base Plate', value: `Molded Polycarbonate (${roofProfile} Corrugated)` },
+                    { label: 'Base Span', value: fmtLen(tv.ventSpan) },
+                    { label: 'Bearing System', value: 'Dual Sealed Zero-Power Ball Bearings' },
+                    { label: 'Boundary Mode', value: boundary.label },
+                  ],
+                });
+              }}
+            >
+              <SpinningTurboVent
+                position={[tv.x, tv.y, tv.z]}
+                rotation={[0, 0, tv.angleZ]}
+                weatherType={weatherType}
+                specs={specs}
+                sheetColor={baseColHex}
+                lowerSheetColor={lowerHex}
+                upperSheetColor={upperHex}
+                ventSpan={tv.ventSpan}
+                mirrorProfileZ={true}
+              />
+            </group>
+          );
+        })}
+
+      {/* Sloped Eave Rainwater Gutters (True Punched Open Floor Holes + RAL 7035 Trough Interior) & 6m-Interval Clamped Box Downpipes */}
+      {!framingOnly &&
+        specs.hasRoof !== false &&
+        drainageRuns.map((run) => {
+          const midX = (run.ax + run.bx) / 2;
+          const midZ = (run.az + run.bz) / 2;
+          const slopedLen = Math.hypot(run.len, run.gutterYB - run.gutterYA);
+          const holeLen = 0.12;
+          const holeW = 0.10;
+          const sideRailW = Math.max(0.02, (gutterW - holeW) / 2);
+          const gutterFloorMats = resources.getAccessoryBoxMaterials(gutterColor, [2], 0.68, 0.25);
+          const gutterInnerWallMats = resources.getAccessoryBoxMaterials(gutterColor, [4], 0.68, 0.25);
+          const gutterOuterWallMats = resources.getAccessoryBoxMaterials(gutterColor, [5], 0.68, 0.25);
+          const gutterLeftStopMats = resources.getAccessoryBoxMaterials(gutterColor, [0], 0.68, 0.25);
+          const gutterRightStopMats = resources.getAccessoryBoxMaterials(gutterColor, [1], 0.68, 0.25);
+
+          // Split gutter floor cleanly around every outlet opening so real punched holes open into each downpipe
+          const sortedHoles = [...run.outlets]
+            .map((o) => {
+              const cx = (o.t - 0.5) * slopedLen;
+              return { cx, x0: Math.max(-slopedLen / 2 + gWallT, cx - holeLen / 2), x1: Math.min(slopedLen / 2 - gWallT, cx + holeLen / 2) };
+            })
+            .sort((a, b) => a.x0 - b.x0);
+          const floorSegs: [number, number][] = [];
+          let curX = -slopedLen / 2;
+          for (const hSeg of sortedHoles) {
+            if (hSeg.x0 > curX + 0.005) floorSegs.push([curX, hSeg.x0]);
+            curX = Math.max(curX, hSeg.x1);
+          }
+          if (slopedLen / 2 > curX + 0.005) floorSegs.push([curX, slopedLen / 2]);
+
+          const shoeRightMats = resources.getAccessoryBoxMaterials(dpColor, [1], 0.45, 0.45);
+          const shoeLeftMats = resources.getAccessoryBoxMaterials(dpColor, [0], 0.45, 0.45);
+          const shoeFrontMats = resources.getAccessoryBoxMaterials(dpColor, [5], 0.45, 0.45);
+          const shoeBackMats = resources.getAccessoryBoxMaterials(dpColor, [4], 0.45, 0.45);
+
+          return (
+            <group key={`irreg_drain_${run.id}`}>
+              {specs.hasGutters !== false && (
+                <group position={[midX, run.gutterY, midZ]} rotation={[0, run.angleY, run.pitchAngle]}>
+                  {/* Solid gutter floor segments between true open punched down-take holes (RAL 7035 trough floor) */}
+                  {floorSegs.map(([fx0, fx1], fIdx) => (
+                    <mesh
+                      key={`irreg_gfloor_${fIdx}`}
+                      receiveShadow
+                      position={[(fx0 + fx1) / 2, -gutterH / 2 + gWallT / 2, 0]}
+                      material={gutterFloorMats}
+                    >
+                      <boxGeometry args={[fx1 - fx0, gWallT, gutterW]} />
+                    </mesh>
+                  ))}
+                  {/* Flanking side rails & recessed dark strainer rim framing each punched drainage opening */}
+                  {sortedHoles.map((hSeg, hIdx) => {
+                    const segW = Math.max(0.01, hSeg.x1 - hSeg.x0);
+                    const cx = (hSeg.x0 + hSeg.x1) / 2;
+                    return (
+                      <group key={`irreg_ghole_${hIdx}`} position={[cx, -gutterH / 2 + gWallT / 2, 0]}>
+                        <mesh receiveShadow position={[0, 0, -(holeW + sideRailW) / 2]} material={gutterFloorMats}>
+                          <boxGeometry args={[segW, gWallT, sideRailW]} />
+                        </mesh>
+                        <mesh receiveShadow position={[0, 0, (holeW + sideRailW) / 2]} material={gutterFloorMats}>
+                          <boxGeometry args={[segW, gWallT, sideRailW]} />
+                        </mesh>
+                        <mesh position={[0, -gWallT * 0.25, 0]}>
+                          <boxGeometry args={[segW - 0.008, 0.005, holeW - 0.008]} />
+                          <meshStandardMaterial color="#090d16" roughness={0.95} />
+                        </mesh>
+                      </group>
+                    );
+                  })}
+                  {/* Inner & outer gutter walls (RAL 7035 inside trough) */}
+                  <mesh receiveShadow position={[0, 0, -gutterW / 2 + gWallT / 2]} material={gutterInnerWallMats}>
+                    <boxGeometry args={[slopedLen, gutterH, gWallT]} />
+                  </mesh>
+                  <mesh receiveShadow position={[0, 0, gutterW / 2 - gWallT / 2]} material={gutterOuterWallMats}>
+                    <boxGeometry args={[slopedLen, gutterH, gWallT]} />
+                  </mesh>
+                  {/* Stop ends (RAL 7035 inside trough) */}
+                  <mesh receiveShadow position={[-slopedLen / 2 + gWallT / 2, 0, 0]} material={gutterLeftStopMats}>
+                    <boxGeometry args={[gWallT, gutterH, gutterW]} />
+                  </mesh>
+                  <mesh receiveShadow position={[slopedLen / 2 - gWallT / 2, 0, 0]} material={gutterRightStopMats}>
+                    <boxGeometry args={[gWallT, gutterH, gutterW]} />
+                  </mesh>
+                </group>
+              )}
+
+              {/* 6m-Interval Box-Profile Downpipes with Rotated Dropper Collars, Pitched Swan-Neck Elbows, Wall Clamps & RAL 7035 Hollow Kick-Out Shoes */}
+              {specs.hasDownPipes !== false &&
+                run.outlets.map((o, oIdx) => {
+                  const shaftBot = 0.20;
+                  const shaftTop = Math.max(shaftBot + 0.2, o.topY - 0.24);
+                  const shaftH = shaftTop - shaftBot;
+                  const yaw = Math.atan2(o.nx, o.nz);
+                  const shoeLen = 0.22;
+                  const wallT = 0.007;
+
+                  // Compute exact pitched swan-neck connecting gutter dropper bottom to vertical wall shaft top
+                  const neckStartY = o.topY - 0.08;
+                  const neckEndY = shaftTop;
+                  const horizOffset = (o.gx - o.pipeX) * o.nx + (o.gz - o.pipeZ) * o.nz;
+                  const vertDrop = Math.max(0.06, neckStartY - neckEndY);
+                  const neckLen = Math.hypot(horizOffset, vertDrop) + 0.04;
+                  const neckPitch = Math.atan2(horizOffset, vertDrop);
+
+                  // Wall-mount dark steel clamp straps every ~2m along shaft
+                  const clampYs: number[] = [];
+                  for (let cy = shaftBot + 0.6; cy < shaftTop - 0.35; cy += 2.0) {
+                    clampYs.push(cy);
+                  }
+
+                  return (
+                    <group key={`irreg_dp_${run.id}_${oIdx}`}>
+                      {/* Rotated Dropper Collar aligned cleanly to sloped eave wall */}
+                      <mesh position={[o.gx, o.topY - 0.045, o.gz]} rotation={[0, yaw, 0]} castShadow>
+                        <boxGeometry args={[pipeWidth + 0.02, 0.09, pipeDepth + 0.02]} />
+                        <meshStandardMaterial color={dpColor} roughness={0.45} metalness={0.45} />
+                      </mesh>
+                      {/* Pitched Swan-Neck Connector Elbow */}
+                      <group position={[(o.gx + o.pipeX) / 2, (neckStartY + neckEndY) / 2, (o.gz + o.pipeZ) / 2]} rotation={[0, yaw, 0]}>
+                        <mesh rotation={[neckPitch, 0, 0]} castShadow>
+                          <boxGeometry args={[pipeWidth, neckLen, pipeDepth]} />
+                          <meshStandardMaterial color={dpColor} roughness={0.45} metalness={0.45} />
+                        </mesh>
+                      </group>
+                      {/* Vertical Box-Profile Shaft */}
+                      <mesh position={[o.pipeX, shaftBot + shaftH / 2, o.pipeZ]} rotation={[0, yaw, 0]} castShadow>
+                        <boxGeometry args={[pipeWidth, shaftH, pipeDepth]} />
+                        <meshStandardMaterial color={dpColor} roughness={0.45} metalness={0.45} />
+                      </mesh>
+                      {/* Wall-Mount Steel Clamp Straps */}
+                      {clampYs.map((cy, clIdx) => (
+                        <mesh
+                          key={`irreg_dp_clamp_${clIdx}`}
+                          position={[o.pipeX - o.nx * 0.012, cy, o.pipeZ - o.nz * 0.012]}
+                          rotation={[0, yaw, 0]}
+                        >
+                          <boxGeometry args={[pipeWidth + 0.024, 0.032, pipeDepth + 0.032]} />
+                          <meshStandardMaterial color="#1e293b" roughness={0.45} metalness={0.75} />
+                        </mesh>
+                      ))}
+                      {/* Hollow 45° Kick-Out Discharge Shoe with RAL 7035 interior chute faces */}
+                      <group position={[o.pipeX + o.nx * 0.065, 0.13, o.pipeZ + o.nz * 0.065]} rotation={[0, yaw, 0]}>
+                        <group rotation={[-Math.PI / 4, 0, 0]}>
+                          <mesh position={[(pipeWidth - wallT) / 2, 0, 0]} material={shoeRightMats}>
+                            <boxGeometry args={[wallT, shoeLen, pipeDepth]} />
+                          </mesh>
+                          <mesh position={[-(pipeWidth - wallT) / 2, 0, 0]} material={shoeLeftMats}>
+                            <boxGeometry args={[wallT, shoeLen, pipeDepth]} />
+                          </mesh>
+                          <mesh position={[0, 0, (pipeDepth - wallT) / 2]} material={shoeFrontMats}>
+                            <boxGeometry args={[pipeWidth - 2 * wallT, shoeLen, wallT]} />
+                          </mesh>
+                          <mesh position={[0, 0, -(pipeDepth - wallT) / 2]} material={shoeBackMats}>
+                            <boxGeometry args={[pipeWidth - 2 * wallT, shoeLen, wallT]} />
+                          </mesh>
+                          <mesh position={[0, 0.055, 0]}>
+                            <boxGeometry args={[pipeWidth - 2 * wallT - 0.002, 0.02, pipeDepth - 2 * wallT - 0.002]} />
+                            <meshStandardMaterial color="#020617" roughness={0.95} metalness={0.05} />
+                          </mesh>
+                        </group>
+                      </group>
+                    </group>
+                  );
+                })}
+            </group>
+          );
+        })}
+
+      {/* Subtle reference ground footprint outline */}
+      <mesh position={[0, -0.07, l / 2]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+        <planeGeometry args={[Math.max(w * 2, 30), Math.max(l * 2, 30)]} />
+        <meshStandardMaterial color="#f1f5f9" roughness={1} transparent opacity={0.01} />
+      </mesh>
     </group>
   );
 }
@@ -5588,7 +12741,10 @@ function UpdateBounds({ specs }: { specs: ProjectSpecs }) {
   const prevRef = useRef<string>('');
 
   useEffect(() => {
-    const key = `${specs.width}_${specs.length}_${specs.eaveHeight}_${specs.roofSlope}_${specs.roofType}`;
+    const irregKey = specs.irregularBoundary?.enabled
+      ? `${specs.irregularBoundary.shapeType}_${specs.irregularBoundary.areaM2}`
+      : 'rect';
+    const key = `${specs.width}_${specs.length}_${specs.eaveHeight}_${specs.roofSlope}_${specs.roofType}_${irregKey}`;
     if (prevRef.current && prevRef.current !== key) {
       prevRef.current = key;
       const timeout = setTimeout(() => {
@@ -5597,7 +12753,7 @@ function UpdateBounds({ specs }: { specs: ProjectSpecs }) {
       return () => clearTimeout(timeout);
     }
     prevRef.current = key;
-  }, [specs.width, specs.length, specs.eaveHeight, specs.roofSlope, specs.roofType, bounds]);
+  }, [specs.width, specs.length, specs.eaveHeight, specs.roofSlope, specs.roofType, specs.irregularBoundary, bounds]);
   
   return null;
 }
@@ -5640,69 +12796,20 @@ function DimensionLine3D({
 }
 
 function StudioEnvironment({ intensity = 1.0 }: { intensity?: number }) {
-  const { gl, scene } = useThree();
-
-  useEffect(() => {
-    let envRT: THREE.WebGLRenderTarget | null = null;
-    const prevEnv = scene.environment;
-    try {
-      const pmremGenerator = new THREE.PMREMGenerator(gl);
-      const roomEnv = new RoomEnvironment();
-      envRT = pmremGenerator.fromScene(roomEnv, 0.04);
-      scene.environment = envRT.texture;
-      if ('environmentIntensity' in scene) {
-        (scene as any).environmentIntensity = intensity;
-      }
-      roomEnv.dispose();
-      pmremGenerator.dispose();
-    } catch {
-      // Gracefully skip IBL if WebGL context is constrained
-    }
-
-    return () => {
-      if (envRT && scene.environment === envRT.texture) {
-        scene.environment = prevEnv;
-      }
-      envRT?.dispose();
-    };
-  }, [gl, scene]);
-
-  useEffect(() => {
-    if ('environmentIntensity' in scene) {
-      (scene as any).environmentIntensity = intensity;
-    }
-  }, [scene, intensity]);
-
-  return null;
-}
-
-let cachedContactShadowTex: THREE.CanvasTexture | null = null;
-function getContactShadowTexture(): THREE.CanvasTexture {
-  if (cachedContactShadowTex) return cachedContactShadowTex;
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const grad = ctx.createRadialGradient(128, 128, 24, 128, 128, 128);
-    grad.addColorStop(0, 'rgba(15, 23, 42, 0.34)');
-    grad.addColorStop(0.55, 'rgba(15, 23, 42, 0.14)');
-    grad.addColorStop(1, 'rgba(15, 23, 42, 0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 256, 256);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  cachedContactShadowTex = tex;
-  return tex;
+  return (
+    <hemisphereLight
+      args={['#f0f9ff', '#cbd5e1', Math.max(0.35, 0.75 * intensity)]}
+      position={[0, 40, 0]}
+    />
+  );
 }
 
 function GroundContactShadow({ width, length }: { width: number; length: number }) {
-  const shadowTex = useMemo(() => getContactShadowTexture(), []);
+  const { contactShadowTex } = useCanvas3DResources();
   return (
     <mesh position={[0, -0.06, 0]} rotation={[-Math.PI / 2, 0, 0]} renderOrder={-1}>
       <planeGeometry args={[Math.max(width * 1.9, 12), Math.max(length * 1.9, 12)]} />
-      <meshBasicMaterial map={shadowTex} transparent opacity={0.85} depthWrite={false} />
+      <meshBasicMaterial map={contactShadowTex} transparent opacity={0.85} depthWrite={false} dispose={null} />
     </mesh>
   );
 }
@@ -5751,26 +12858,753 @@ class WebGLErrorBoundary extends React.Component<
   }
 }
 
-function Building3DVisualizer({ specs, dimensionUnit, panelColors, setPanelColors, framingOnly = false, weatherType = 'clear' }: { specs: ProjectSpecs, dimensionUnit: 'm' | 'ft', panelColors: Record<string, string>, setPanelColors: React.Dispatch<React.SetStateAction<Record<string, string>>>, framingOnly?: boolean, weatherType?: string }) {
+function ProductSpecsInspectorPanel({
+  selectedProduct,
+  specs,
+  setSpecs,
+  panelColors,
+  setPanelColors,
+  colorLocked,
+  setColorLocked,
+  onClose,
+  fixed = false,
+}: {
+  selectedProduct: SelectedProductInfo;
+  specs: ProjectSpecs;
+  setSpecs: React.Dispatch<React.SetStateAction<ProjectSpecs>>;
+  panelColors: Record<string, string>;
+  setPanelColors: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  colorLocked: boolean;
+  setColorLocked: React.Dispatch<React.SetStateAction<boolean>>;
+  onClose: () => void;
+  fixed?: boolean;
+}) {
+  const [applyScope, setApplyScope] = useState<'single' | 'all'>('single');
+  const [quickTarget, setQuickTarget] = useState<'roof' | 'wall'>('roof');
+  const [codeInput, setCodeInput] = useState('');
+  const [codeFeedback, setCodeFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const isSheetItem = !!selectedProduct.panelKey && !selectedProduct.isSkylight;
+  const isAccessoryWithColor = !isSheetItem && !!selectedProduct.specColorKey;
+  const showQuickRoofWallSelector = !isSheetItem && !isAccessoryWithColor && !selectedProduct.isSkylight;
+
+  // Resolve current live color dynamically from specs + panelColors
+  const resolvedCurrentColor = useMemo(() => {
+    if (selectedProduct.isSkylight) return 'transparent';
+    if (isSheetItem && selectedProduct.panelKey && selectedProduct.panelType) {
+      const base =
+        selectedProduct.panelType === 'roof'
+          ? specs.roofColor || '#0089b6'
+          : specs.wallColor || '#0089b6';
+      return getPanelColor(selectedProduct.panelKey, base, selectedProduct.panelType, specs, panelColors);
+    }
+    if (isAccessoryWithColor && selectedProduct.specColorKey) {
+      return ((specs as any)[selectedProduct.specColorKey] as string) || selectedProduct.defaultColor || '#0089b6';
+    }
+    return quickTarget === 'roof'
+      ? specs.roofColor || '#0089b6'
+      : specs.wallColor || '#0089b6';
+  }, [selectedProduct, isSheetItem, isAccessoryWithColor, quickTarget, specs, panelColors]);
+
+  const activeColorName = getColorDisplayName(resolvedCurrentColor);
+  const activeColorCode = getShortColorCode(resolvedCurrentColor);
+  const hasIndividualOverride = !!(isSheetItem && selectedProduct.panelKey && panelColors[selectedProduct.panelKey]);
+
+  useEffect(() => {
+    setCodeInput(resolvedCurrentColor === 'transparent' ? '' : activeColorCode);
+    setCodeFeedback(null);
+  }, [selectedProduct.id, resolvedCurrentColor, activeColorCode]);
+
+  const applyColorHex = (hex: string, label?: string) => {
+    if (colorLocked) {
+      setCodeFeedback({ ok: false, msg: 'Color edits are locked. Unlock to modify.' });
+      return;
+    }
+    const norm = normalizeHexColor(hex);
+    if (isSheetItem && selectedProduct.panelKey && selectedProduct.panelType) {
+      if (applyScope === 'single') {
+        setPanelColors((prev) => ({ ...prev, [selectedProduct.panelKey!]: norm }));
+      } else {
+        const keyToSet = selectedProduct.panelType === 'roof' ? 'roofColor' : 'wallColor';
+        setSpecs((prev) => ({ ...prev, [keyToSet]: norm, pvcCapColor: norm }));
+        // Clear per-sheet overrides on the same surface so global color applies cleanly
+        setPanelColors((prev) => {
+          const next: Record<string, string> = {};
+          const isWall = selectedProduct.panelType === 'wall';
+          Object.entries(prev).forEach(([k, v]) => {
+            const kIsWall = k.startsWith('wall_');
+            if (kIsWall !== isWall) next[k] = v;
+          });
+          return next;
+        });
+      }
+    } else if (isAccessoryWithColor && selectedProduct.specColorKey) {
+      setSpecs((prev) => ({ ...prev, [selectedProduct.specColorKey!]: norm }));
+    } else if (showQuickRoofWallSelector) {
+      const keyToSet = quickTarget === 'roof' ? 'roofColor' : 'wallColor';
+      setSpecs((prev) => ({ ...prev, [keyToSet]: norm, pvcCapColor: norm }));
+    }
+    setCodeFeedback({
+      ok: true,
+      msg: `Applied ${label || getColorDisplayName(norm)} — BOM updated`,
+    });
+  };
+
+  const handleManualSubmit = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (colorLocked) {
+      setCodeFeedback({ ok: false, msg: 'Color edits are locked. Unlock to apply.' });
+      return;
+    }
+    const resolved = resolveColorCodeInput(codeInput);
+    if (!resolved) {
+      setCodeFeedback({
+        ok: false,
+        msg: 'Enter a valid RAL code (e.g. RAL 5012, 7016) or Hex (#0089b6)',
+      });
+      return;
+    }
+    applyColorHex(resolved.hex, resolved.name);
+  };
+
+  const colorTargetLabel = isSheetItem
+    ? applyScope === 'single'
+      ? 'Selected Sheet Color'
+      : selectedProduct.panelType === 'roof'
+      ? 'All Roof Sheets Color'
+      : 'All Wall Sheets Color'
+    : isAccessoryWithColor
+    ? `${selectedProduct.title} Color`
+    : quickTarget === 'roof'
+    ? 'Roof Sheets Color'
+    : 'Wall Sheets Color';
+
+  return (
+    <div
+      data-no-inspector="true"
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+      className={`${
+        fixed
+          ? 'fixed bottom-4 left-4 z-50 max-h-[80vh]'
+          : 'absolute bottom-3 left-3 z-30 max-h-[calc(100%-4.5rem)]'
+      } w-[calc(100%-2rem)] sm:w-[360px] overflow-y-auto bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl shadow-2xl text-slate-800 cursor-default`}
+    >
+      {/* Header */}
+      <div className="sticky top-0 z-10 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3.5 py-2.5 flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+              {selectedProduct.category}
+            </span>
+            {colorLocked && (
+              <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                <Lock className="w-2.5 h-2.5" />
+                Locked
+              </span>
+            )}
+          </div>
+          <h4 className="text-sm font-bold text-slate-900 leading-tight mt-1 truncate">
+            {selectedProduct.title}
+          </h4>
+          {selectedProduct.subtitle && (
+            <p className="text-[11px] text-slate-500 truncate">{selectedProduct.subtitle}</p>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors shrink-0"
+          title="Close Inspector"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="p-3.5 space-y-3">
+        {/* Technical Specifications Grid */}
+        <div>
+          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1.5 flex items-center gap-1">
+            <Info className="w-3 h-3 text-blue-600" />
+            Product Specifications
+          </div>
+          <div className="bg-slate-50 border border-slate-200/80 rounded-lg divide-y divide-slate-200/70">
+            {selectedProduct.specsList.map((row) => (
+              <div key={row.label} className="px-2.5 py-1.5 flex items-start justify-between gap-3 text-xs">
+                <span className="text-slate-500 font-medium shrink-0">{row.label}</span>
+                <span className="text-slate-800 font-semibold text-right leading-snug">{row.value}</span>
+              </div>
+            ))}
+            {!selectedProduct.isSkylight && (isSheetItem || isAccessoryWithColor) && (
+              <div className="px-2.5 py-1.5 flex items-center justify-between gap-3 text-xs">
+                <span className="text-slate-500 font-medium shrink-0">Active Color</span>
+                <span className="inline-flex items-center gap-1.5 text-slate-800 font-semibold text-right">
+                  <span
+                    className="w-3 h-3 rounded-full border border-slate-400 shrink-0"
+                    style={{ backgroundColor: resolvedCurrentColor }}
+                  />
+                  <span>{activeColorName}</span>
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Color Lock & Manual Color Code Entry Section */}
+        {!selectedProduct.isSkylight && (
+          <div className="border-t border-slate-200 pt-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Palette className="w-3.5 h-3.5 text-blue-600" />
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                  {colorTargetLabel}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setColorLocked((prev) => !prev)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
+                  colorLocked
+                    ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+                title={colorLocked ? 'Unlock color modifications' : 'Lock color modifications'}
+              >
+                {colorLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                {colorLocked ? 'Unlock Colors' : 'Lock Colors'}
+              </button>
+            </div>
+
+            {/* Scope Toggle for Individual Sheet vs All Sheets */}
+            {isSheetItem && (
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg p-0.5 bg-slate-100 border border-slate-200 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setApplyScope('single')}
+                    className={`px-2 py-1 rounded-md font-semibold transition-all ${
+                      applyScope === 'single' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    This Sheet Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setApplyScope('all')}
+                    className={`px-2 py-1 rounded-md font-semibold transition-all ${
+                      applyScope === 'all' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    All {selectedProduct.panelType === 'roof' ? 'Roof' : 'Wall'} Sheets
+                  </button>
+                </div>
+                {hasIndividualOverride && !colorLocked && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPanelColors((prev) => {
+                        const next = { ...prev };
+                        delete next[selectedProduct.panelKey!];
+                        return next;
+                      });
+                      setCodeFeedback({ ok: true, msg: 'Restored default sheet color — BOM updated' });
+                    }}
+                    className="text-[11px] font-medium text-blue-600 hover:underline"
+                  >
+                    Reset Sheet
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Quick Roof / Wall Toggle when inspecting Building Overview or Structure */}
+            {showQuickRoofWallSelector && (
+              <div className="inline-flex rounded-lg p-0.5 bg-slate-100 border border-slate-200 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setQuickTarget('roof')}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-all ${
+                    quickTarget === 'roof' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Roof Sheets ({getShortColorCode(specs.roofColor, '#0089b6')})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickTarget('wall')}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-all ${
+                    quickTarget === 'wall' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Wall Sheets ({getShortColorCode(specs.wallColor, '#0089b6')})
+                </button>
+              </div>
+            )}
+
+            {/* Manual RAL / Hex Code Entry */}
+            <form onSubmit={handleManualSubmit} className="flex items-center gap-1.5">
+              <div className="relative flex-1">
+                <input
+                  type="text"
+                  value={codeInput}
+                  disabled={colorLocked}
+                  onChange={(e) => {
+                    setCodeInput(e.target.value);
+                    setCodeFeedback(null);
+                  }}
+                  placeholder="RAL 5012, 7016, or #0089b6"
+                  className={`w-full text-xs border rounded-md px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+                    colorLocked
+                      ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                      : 'bg-white border-slate-300 text-slate-800'
+                  }`}
+                />
+              </div>
+              <div
+                className={`w-7 h-7 rounded-md border overflow-hidden relative shrink-0 ${
+                  colorLocked ? 'border-slate-200 opacity-50 cursor-not-allowed' : 'border-slate-300 shadow-sm'
+                }`}
+                title={colorLocked ? 'Unlock colors to pick custom color' : 'Pick custom color'}
+              >
+                <input
+                  type="color"
+                  disabled={colorLocked}
+                  value={resolvedCurrentColor.startsWith('#') ? resolvedCurrentColor : '#0089b6'}
+                  onChange={(e) => applyColorHex(e.target.value)}
+                  className="absolute inset-[-10px] w-12 h-12 cursor-pointer disabled:cursor-not-allowed p-0 border-0"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={colorLocked}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors shrink-0 ${
+                  colorLocked
+                    ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                    : 'bg-blue-600 text-white hover:bg-blue-700'
+                }`}
+              >
+                Apply
+              </button>
+            </form>
+
+            {/* Standard RAL Swatches */}
+            <div className={`flex flex-wrap gap-1.5 pt-0.5 ${colorLocked ? 'opacity-50 pointer-events-none' : ''}`}>
+              {STANDARD_COLORS.map((c) => {
+                const isSelected = normalizeHexColor(resolvedCurrentColor) === c.hex.toLowerCase();
+                return (
+                  <button
+                    key={c.hex}
+                    type="button"
+                    disabled={colorLocked}
+                    onClick={() => applyColorHex(c.hex, c.name)}
+                    title={c.name}
+                    className={`w-5 h-5 rounded-full border transition-transform ${
+                      isSelected
+                        ? 'border-slate-900 scale-125 ring-2 ring-blue-500/40'
+                        : 'border-slate-300 hover:scale-110'
+                    }`}
+                    style={{ backgroundColor: c.hex }}
+                  />
+                );
+              })}
+            </div>
+
+            {codeFeedback && (
+              <p
+                className={`text-[11px] font-medium flex items-center gap-1 ${
+                  codeFeedback.ok ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              >
+                {codeFeedback.ok && <Check className="w-3 h-3 shrink-0" />}
+                <span>{codeFeedback.msg}</span>
+              </p>
+            )}
+            <p className="text-[10px] text-slate-500">
+              {colorLocked
+                ? 'Color modifications are locked. Click Unlock Colors above to edit sheet or accessory finishes.'
+                : 'Selecting a swatch or entering a RAL / Hex code automatically updates the 3D model and Bill of Materials.'}
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Building3DVisualizer({
+  specs,
+  setSpecs,
+  dimensionUnit,
+  panelColors,
+  setPanelColors,
+  framingOnly = false,
+  weatherType = 'clear',
+  colorLocked,
+  setColorLocked,
+  selectedProduct,
+  setSelectedProduct,
+  buildOverviewSpecs,
+}: {
+  specs: ProjectSpecs;
+  setSpecs: React.Dispatch<React.SetStateAction<ProjectSpecs>>;
+  dimensionUnit: 'm' | 'ft';
+  panelColors: Record<string, string>;
+  setPanelColors: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  framingOnly?: boolean;
+  weatherType?: string;
+  colorLocked: boolean;
+  setColorLocked: React.Dispatch<React.SetStateAction<boolean>>;
+  selectedProduct: SelectedProductInfo | null;
+  setSelectedProduct: React.Dispatch<React.SetStateAction<SelectedProductInfo | null>>;
+  buildOverviewSpecs: () => SelectedProductInfo;
+}) {
   const [isInside, setIsInside] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewerMode>('3d');
+  const [arState, setArState] = useState<ARTransformState>({
+    scale: 0.25,
+    rotationDeg: 0,
+    elevation: 0,
+    offsetX: 0,
+    offsetZ: 0,
+    locked: false,
+    showReticle: true,
+  });
+  const [arFacingMode, setArFacingMode] = useState<'environment' | 'user'>('environment');
+  const [arCameraStatus, setArCameraStatus] = useState<'loading' | 'live' | 'fallback'>('loading');
+  const [arCameraRetryNonce, setArCameraRetryNonce] = useState(0);
+  const [vrWaypoint, setVrWaypoint] = useState<VRWaypointId>('outside');
+  const [vrWaypointNonce, setVrWaypointNonce] = useState(0);
+  const [vrStereo, setVrStereo] = useState(false);
+  const [vrIpdMm, setVrIpdMm] = useState(64);
+  const [vrGyroEnabled, setVrGyroEnabled] = useState(false);
+  const [vrGyroMsg, setVrGyroMsg] = useState<string | null>(null);
+  const [vrHudHidden, setVrHudHidden] = useState(false);
+  const [xrSupport, setXrSupport] = useState<WebXRSupportInfo>({ ar: false, vr: false });
+  const [xrSessionActive, setXrSessionActive] = useState(false);
+  const gamepadInfo = useGamepadStatus();
+  const [isExportingHtml, setIsExportingHtml] = useState(false);
+  const [isRecordingVideo, setIsRecordingVideo] = useState(false);
+  const [videoRecordProgress, setVideoRecordProgress] = useState(0);
+  const [readyVideo, setReadyVideo] = useState<{ blob: Blob; file: File; url: string; filename: string } | null>(null);
+  const [includeExportWatermark, setIncludeExportWatermark] = useState(true);
+  const [shareMenuOpen, setShareMenuOpen] = useState(false);
   const [contextLost, setContextLost] = useState(false);
   const [canvasRetryKey, setCanvasRetryKey] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
+  const shareMenuRef = useRef<HTMLDivElement>(null);
+  const buildingGroupRef = useRef<THREE.Group>(null);
+  const controlsRef = useRef<any>(null);
+  const arVideoRef = useRef<HTMLVideoElement | null>(null);
+  const xrSessionRef = useRef<any>(null);
+  const vrMoveStateRef = useRef<VRMoveState>({
+    forward: false,
+    backward: false,
+    left: false,
+    right: false,
+    up: false,
+    down: false,
+    analogX: 0,
+    analogY: 0,
+  });
+  const videoAbortRef = useRef<AbortController | null>(null);
+  const readyVideoUrlRef = useRef<string | null>(null);
   const r3fStateRef = useRef<{ gl: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.Camera } | null>(null);
   const contextCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    rainSynthesizer.setInside(isInside);
-  }, [isInside]);
+    let active = true;
+    detectWebXRSupport().then((info) => {
+      if (active) setXrSupport(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!shareMenuOpen) return;
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (shareMenuRef.current && !shareMenuRef.current.contains(e.target as Node)) {
+        setShareMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [shareMenuOpen]);
+
+  useEffect(() => {
+    const insideAudio =
+      viewMode === 'vr'
+        ? vrWaypoint === 'inside' || vrWaypoint === 'truss'
+        : viewMode === '3d' && isInside;
+    rainSynthesizer.setInside(insideAudio);
+  }, [isInside, viewMode, vrWaypoint]);
+
+  useEffect(() => {
+    dispatchImmersiveMode(isFullscreen || viewMode !== '3d');
+    return () => {
+      dispatchImmersiveMode(false);
+    };
+  }, [isFullscreen, viewMode]);
+
+  const handleExitArVr = useCallback(() => {
+    if (xrSessionRef.current) {
+      xrSessionRef.current.end?.().catch(() => {});
+      xrSessionRef.current = null;
+      setXrSessionActive(false);
+    }
+    setVrGyroEnabled(false);
+    setVrGyroMsg(null);
+    setVrStereo(false);
+    setVrHudHidden(false);
+    vrMoveStateRef.current = {
+      forward: false,
+      backward: false,
+      left: false,
+      right: false,
+      up: false,
+      down: false,
+      analogX: 0,
+      analogY: 0,
+    };
+    setViewMode('3d');
+  }, []);
+
+  const handleCycleVrWaypoint = useCallback(() => {
+    const order: VRWaypointId[] = ['outside', 'inside', 'truss', 'corner'];
+    setVrWaypoint((curr) => order[(order.indexOf(curr) + 1) % order.length]);
+    setVrWaypointNonce((n) => n + 1);
+  }, []);
+
+  const handleReset3DCamera = useCallback(() => {
+    const r3f = r3fStateRef.current;
+    const controls = controlsRef.current;
+    if (!r3f || !controls) return;
+    if (isInside) {
+      r3f.camera.position.set(0, 1.6, specs.length / 4);
+      controls.target.set(0, 1.6, specs.length / 2);
+    } else {
+      r3f.camera.position.set(specs.width * 1.5, specs.eaveHeight * 2, specs.length * 1.5);
+      controls.target.set(0, specs.eaveHeight / 2, 0);
+    }
+    controls.update();
+  }, [isInside, specs.width, specs.length, specs.eaveHeight]);
+
+  useEffect(() => {
+    if (viewMode === '3d') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleExitArVr();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewMode, handleExitArVr]);
 
   useEffect(() => {
     return () => {
+      videoAbortRef.current?.abort();
+      if (xrSessionRef.current) {
+        xrSessionRef.current.end?.().catch(() => {});
+        xrSessionRef.current = null;
+      }
+      if (readyVideoUrlRef.current) {
+        URL.revokeObjectURL(readyVideoUrlRef.current);
+        readyVideoUrlRef.current = null;
+      }
       contextCleanupRef.current?.();
       contextCleanupRef.current = null;
       r3fStateRef.current = null;
     };
   }, []);
+
+  const handleEnterAR = () => {
+    setShareMenuOpen(false);
+    setSelectedProduct(null);
+    setIsInside(false);
+    setArState({
+      scale: 0.25,
+      rotationDeg: 0,
+      elevation: 0,
+      offsetX: 0,
+      offsetZ: 0,
+      locked: false,
+      showReticle: true,
+    });
+    setViewMode('ar');
+  };
+
+  const handleEnterVR = () => {
+    setShareMenuOpen(false);
+    setSelectedProduct(null);
+    setVrWaypoint(isInside ? 'inside' : 'outside');
+    setVrWaypointNonce((n) => n + 1);
+    setVrGyroEnabled(false);
+    setVrGyroMsg(null);
+    setViewMode('vr');
+  };
+
+  const handleToggleVrGyro = async () => {
+    if (vrGyroEnabled) {
+      setVrGyroEnabled(false);
+      setVrGyroMsg(null);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof DeviceOrientationEvent === 'undefined') {
+      setVrGyroMsg('Gyroscope unavailable on this device — drag to look 360°');
+      setTimeout(() => setVrGyroMsg(null), 3500);
+      return;
+    }
+    try {
+      const reqPerm = (DeviceOrientationEvent as any).requestPermission;
+      if (typeof reqPerm === 'function') {
+        const res = await reqPerm();
+        if (res !== 'granted') {
+          setVrGyroMsg('Motion sensor permission denied — drag to look 360°');
+          setTimeout(() => setVrGyroMsg(null), 3500);
+          return;
+        }
+      }
+      setVrGyroEnabled(true);
+      setVrGyroMsg('Move or rotate your phone to look around 360°');
+      setTimeout(() => setVrGyroMsg(null), 3000);
+    } catch {
+      setVrGyroMsg('Motion sensors blocked — drag to look 360°');
+      setTimeout(() => setVrGyroMsg(null), 3500);
+    }
+  };
+
+  const handleLaunchWebXR = async (mode: 'immersive-ar' | 'immersive-vr') => {
+    const r3f = r3fStateRef.current;
+    if (!r3f) return;
+    const session = await launchWebXRSession(r3f.gl, mode, () => {
+      xrSessionRef.current = null;
+      setXrSessionActive(false);
+    });
+    if (session) {
+      xrSessionRef.current = session;
+      setXrSessionActive(true);
+    }
+  };
+
+  const handleCaptureArPhoto = async () => {
+    if (!containerRef.current) return;
+    const glCanvas = containerRef.current.querySelector('canvas');
+    if (!glCanvas) return;
+
+    try {
+      if (r3fStateRef.current) {
+        r3fStateRef.current.gl.render(r3fStateRef.current.scene, r3fStateRef.current.camera);
+      }
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = glCanvas.width;
+      outCanvas.height = glCanvas.height;
+      const ctx = outCanvas.getContext('2d');
+      if (!ctx) return;
+
+      const video = arVideoRef.current;
+      if (video && arCameraStatus === 'live' && video.videoWidth > 0 && video.videoHeight > 0) {
+        // Object-cover crop so camera feed aligns seamlessly with the 3D overlay
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const cw = outCanvas.width;
+        const ch = outCanvas.height;
+        const videoAspect = vw / vh;
+        const canvasAspect = cw / ch;
+        let sx = 0;
+        let sy = 0;
+        let sw = vw;
+        let sh = vh;
+        if (videoAspect > canvasAspect) {
+          sw = vh * canvasAspect;
+          sx = (vw - sw) / 2;
+        } else {
+          sh = vw / canvasAspect;
+          sy = (vh - sh) / 2;
+        }
+        ctx.save();
+        if (arFacingMode === 'user') {
+          ctx.translate(cw, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch);
+        ctx.restore();
+      } else {
+        const grad = ctx.createLinearGradient(0, 0, 0, outCanvas.height);
+        grad.addColorStop(0, '#0f172a');
+        grad.addColorStop(0.5, '#1e293b');
+        grad.addColorStop(1, '#334155');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+      }
+
+      // Composite transparent 3D PEB render directly over the live camera frame
+      ctx.drawImage(glCanvas, 0, 0);
+
+      if (includeExportWatermark) {
+        const wC = outCanvas.width;
+        const hC = outCanvas.height;
+        const badgeText = 'UNIVERSE  •  UPEB AR SITE VIEW  •  9752556113';
+        const wmSize = Math.max(12, Math.round(hC * 0.022));
+        ctx.font = `700 ${wmSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        const wmW = ctx.measureText(badgeText).width;
+        const wmPadX = Math.round(wmSize * 0.85);
+        const wmPadY = Math.round(wmSize * 0.48);
+        const wmBoxW = wmW + wmPadX * 2;
+        const wmBoxH = wmSize + wmPadY * 2;
+        const margin = Math.round(hC * 0.024);
+        const wmX = wC - wmBoxW - margin;
+        const wmY = hC - wmBoxH - margin;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+        ctx.beginPath();
+        ctx.roundRect(wmX, wmY, wmBoxW, wmBoxH, 8);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, wmX + wmPadX, wmY + wmBoxH / 2 + 0.5);
+      }
+
+      const dataUrl = outCanvas.toDataURL('image/png');
+      const pngFilename = includeExportWatermark
+        ? `upeb-ar-site-${specs.width}x${specs.length}.png`
+        : `peb-ar-site-clean-${specs.width}x${specs.length}.png`;
+
+      const downloadArPng = () => {
+        const a = document.createElement('a');
+        a.href = dataUrl;
+        a.download = pngFilename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      };
+
+      if (navigator.canShare && navigator.canShare({ files: [new File([], '')] })) {
+        const blob = await (await fetch(dataUrl)).blob();
+        const file = new File([blob], pngFilename, { type: 'image/png' });
+        try {
+          await navigator.share({
+            title: `AR Site View (${specs.width}m × ${specs.length}m PEB)`,
+            text: 'Augmented Reality site preview of the proposed PEB structure.',
+            files: [file],
+          });
+        } catch (shareErr: any) {
+          if (shareErr?.name !== 'AbortError' && !shareErr?.message?.includes('Share canceled')) {
+            downloadArPng();
+          }
+        }
+      } else {
+        downloadArPng();
+      }
+    } catch (err) {
+      console.error('Error capturing AR photo:', err);
+    }
+  };
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
@@ -5792,56 +13626,114 @@ function Building3DVisualizer({ specs, dimensionUnit, panelColors, setPanelColor
     return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
   }, []);
 
-  const handleShare = async () => {
+  const handleShare = async (mode: 'share' | 'download' = 'share') => {
     if (!containerRef.current) return;
     const canvas = containerRef.current.querySelector('canvas');
     if (!canvas) return;
-    
+    setShareMenuOpen(false);
+
     try {
       // Force an immediate render frame before capture so preserveDrawingBuffer is not needed
       if (r3fStateRef.current) {
         r3fStateRef.current.gl.render(r3fStateRef.current.scene, r3fStateRef.current.camera);
       }
 
-      // Create a new canvas to draw the WebGL canvas and add the watermark
-      const watermarkedCanvas = document.createElement('canvas');
-      watermarkedCanvas.width = canvas.width;
-      watermarkedCanvas.height = canvas.height;
-      const ctx = watermarkedCanvas.getContext('2d');
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = canvas.width;
+      outCanvas.height = canvas.height;
+      const ctx = outCanvas.getContext('2d');
       if (!ctx) return;
-      
-      // Draw the original WebGL canvas
+
       ctx.drawImage(canvas, 0, 0);
-      
-      // Add watermark
-      ctx.font = '24px sans-serif';
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-      const text = 'UPEB by M.G. INDUSTRIES 9752556113';
-      const textWidth = ctx.measureText(text).width;
-      
-      // Add a slight shadow/stroke for visibility on light/dark backgrounds
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-      ctx.lineWidth = 3;
-      ctx.strokeText(text, watermarkedCanvas.width - textWidth - 20, watermarkedCanvas.height - 20);
-      ctx.fillText(text, watermarkedCanvas.width - textWidth - 20, watermarkedCanvas.height - 20);
-      
-      const dataUrl = watermarkedCanvas.toDataURL('image/png');
-      
-      // If Web Share API with files is supported
-      if (navigator.canShare && navigator.canShare({ files: [new File([], '')] })) {
-        const blob = await (await fetch(dataUrl)).blob();
-        const file = new File([blob], 'structure-visualization.png', { type: 'image/png' });
-        await navigator.share({
-          title: 'Structure Visualization',
-          text: 'Here is the 3D visualization of the proposed structure.',
-          files: [file]
-        });
-      } else {
-        // Fallback to downloading the image
+
+      if (includeExportWatermark) {
+        const wC = outCanvas.width;
+        const hC = outCanvas.height;
+
+        // Translucent diagonal "UNIVERSE" brand watermark across the image
+        ctx.save();
+        ctx.translate(wC / 2, hC / 2);
+        ctx.rotate(-0.32);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        const mainSize = Math.max(36, Math.round(hC * 0.105));
+        ctx.font = `800 ${mainSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        ctx.lineWidth = Math.max(1.5, Math.round(hC * 0.003));
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.13)';
+        ctx.strokeText('UNIVERSE', 0, 0);
+        ctx.fillText('UNIVERSE', 0, 0);
+
+        const subSize = Math.max(11, Math.round(hC * 0.022));
+        ctx.font = `700 ${subSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.14)';
+        ctx.strokeText('STRENGTHENING THE UNIVERSE', 0, mainSize * 0.56);
+        ctx.fillText('STRENGTHENING THE UNIVERSE', 0, mainSize * 0.56);
+        ctx.restore();
+
+        // Crisp bottom-right Universe branding badge
+        const badgeText = 'UNIVERSE  •  UPEB by M.G. INDUSTRIES  •  9752556113';
+        const wmSize = Math.max(12, Math.round(hC * 0.022));
+        ctx.font = `700 ${wmSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        const wmW = ctx.measureText(badgeText).width;
+        const wmPadX = Math.round(wmSize * 0.85);
+        const wmPadY = Math.round(wmSize * 0.48);
+        const wmBoxW = wmW + wmPadX * 2;
+        const wmBoxH = wmSize + wmPadY * 2;
+        const margin = Math.round(hC * 0.024);
+        const wmX = wC - wmBoxW - margin;
+        const wmY = hC - wmBoxH - margin;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+        ctx.beginPath();
+        ctx.roundRect(wmX, wmY, wmBoxW, wmBoxH, 8);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.fillStyle = '#0f172a';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, wmX + wmPadX, wmY + wmBoxH / 2 + 0.5);
+      }
+
+      const dataUrl = outCanvas.toDataURL('image/png');
+      const pngFilename = includeExportWatermark
+        ? 'upeb-structure-visualization.png'
+        : 'structure-visualization-clean.png';
+
+      const triggerPngDownload = () => {
         const a = document.createElement('a');
         a.href = dataUrl;
-        a.download = 'structure-visualization.png';
+        a.download = pngFilename;
+        document.body.appendChild(a);
         a.click();
+        document.body.removeChild(a);
+      };
+
+      if (mode === 'download') {
+        triggerPngDownload();
+        return;
+      }
+
+      // If Web Share API with files is supported, attempt share and gracefully fall back to download if gesture expired
+      if (navigator.canShare && navigator.canShare({ files: [new File([], '')] })) {
+        const blob = await (await fetch(dataUrl)).blob();
+        const file = new File([blob], pngFilename, { type: 'image/png' });
+        try {
+          await navigator.share({
+            title: 'Structure Visualization',
+            text: 'Here is the 3D visualization of the proposed structure.',
+            files: [file]
+          });
+        } catch (shareErr: any) {
+          if (shareErr?.name !== 'AbortError' && !shareErr?.message?.includes('Share canceled')) {
+            triggerPngDownload();
+          }
+        }
+      } else {
+        triggerPngDownload();
       }
     } catch (err: any) {
       if (err.name !== 'AbortError' && !err.message?.includes('Share canceled')) {
@@ -5850,48 +13742,588 @@ function Building3DVisualizer({ specs, dimensionUnit, panelColors, setPanelColor
     }
   };
 
+  const handleShare3DHtml = async (mode: 'share' | 'download' = 'share') => {
+    if (!buildingGroupRef.current || isExportingHtml) return;
+    setShareMenuOpen(false);
+    setIsExportingHtml(true);
+    try {
+      const boundary = specs.irregularBoundary?.enabled ? specs.irregularBoundary : undefined;
+      const { html, filename } = await generateStandalone3DHtml(buildingGroupRef.current, {
+        title: `${specs.width}m × ${specs.length}m ${specs.roofType} PEB Structure`,
+        widthM: specs.width,
+        lengthM: specs.length,
+        eaveHeightM: specs.eaveHeight,
+        roofType: specs.roofType,
+        roofSlope: specs.roofSlope,
+        roofProfile: specs.roofProfile || '7v Profile',
+        wallProfile: specs.wallProfile || '7v Profile',
+        frameType: specs.frameType || 'Portal Frame',
+        boundaryLabel: boundary?.label,
+        areaM2: boundary?.areaM2,
+        perimeterM: boundary?.perimeterM,
+        dimensionUnit,
+        includeWatermark: includeExportWatermark,
+      });
+
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const file = new File([blob], filename, { type: 'text/html' });
+
+      const triggerHtmlDownload = () => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      };
+
+      if (mode === 'download') {
+        triggerHtmlDownload();
+        return;
+      }
+
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({
+            title: `Interactive 3D PEB Model (${specs.width}m × ${specs.length}m)`,
+            text: 'Open this HTML file in any browser to orbit, zoom, and inspect the 3D PEB structure.',
+            files: [file],
+          });
+        } catch (shareErr: any) {
+          // If the async GLB export outlasted the browser's user-gesture window (NotAllowedError), fall back cleanly to download
+          if (shareErr?.name !== 'AbortError' && !shareErr?.message?.includes('Share canceled')) {
+            triggerHtmlDownload();
+          }
+        }
+      } else {
+        triggerHtmlDownload();
+      }
+    } catch (err: any) {
+      if (err?.name !== 'AbortError' && !err?.message?.includes('Share canceled')) {
+        console.error('Error exporting interactive 3D HTML:', err);
+      }
+    } finally {
+      setIsExportingHtml(false);
+    }
+  };
+
+  const clearReadyVideo = () => {
+    if (readyVideoUrlRef.current) {
+      URL.revokeObjectURL(readyVideoUrlRef.current);
+      readyVideoUrlRef.current = null;
+    }
+    setReadyVideo(null);
+  };
+
+  const triggerVideoDownload = (url: string, filename: string) => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const handleShareReadyVideo = async () => {
+    if (!readyVideo) return;
+    if (navigator.canShare && navigator.canShare({ files: [readyVideo.file] })) {
+      try {
+        await navigator.share({
+          title: `360° Auto-Rotation Video (${specs.width}m × ${specs.length}m PEB)`,
+          text: '360° turntable showcase video of the proposed PEB structure.',
+          files: [readyVideo.file],
+        });
+        clearReadyVideo();
+        return;
+      } catch (shareErr: any) {
+        if (shareErr?.name === 'AbortError' || shareErr?.message?.includes('Share canceled')) {
+          return;
+        }
+      }
+    }
+    triggerVideoDownload(readyVideo.url, readyVideo.filename);
+    clearReadyVideo();
+  };
+
+  const handleShare3DVideo = async (mode: 'share' | 'download' = 'share') => {
+    if (isRecordingVideo) {
+      videoAbortRef.current?.abort();
+      return;
+    }
+    const r3f = r3fStateRef.current;
+    if (!r3f) return;
+
+    setShareMenuOpen(false);
+    clearReadyVideo();
+    if (isInside) {
+      setIsInside(false);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+
+    const abortController = new AbortController();
+    videoAbortRef.current = abortController;
+    setIsRecordingVideo(true);
+    setVideoRecordProgress(0);
+
+    try {
+      const target = new THREE.Vector3(0, specs.eaveHeight / 2, 0);
+      const maxSpan = Math.max(specs.width, specs.length, 8);
+      const defaultRadius = maxSpan * 1.45;
+      const defaultElevation = Math.max(specs.eaveHeight * 1.35, maxSpan * 0.42);
+      const badgeDims =
+        dimensionUnit === 'ft'
+          ? `${(specs.width * 3.28084).toFixed(1)}ft × ${(specs.length * 3.28084).toFixed(1)}ft × ${(specs.eaveHeight * 3.28084).toFixed(1)}ft`
+          : `${specs.width}m × ${specs.length}m × ${specs.eaveHeight}m`;
+
+      const { blob, filename, mimeType } = await record360TurntableVideo(
+        r3f.gl,
+        r3f.scene,
+        r3f.camera,
+        controlsRef.current,
+        {
+          targetObject: buildingGroupRef.current,
+          target,
+          radius: defaultRadius,
+          elevationY: defaultElevation,
+          durationMs: 14000,
+          fps: 30,
+          filenameBase: includeExportWatermark
+            ? `upeb-360-${specs.width}x${specs.length}-${specs.roofType}`
+            : `peb-360-clean-${specs.width}x${specs.length}-${specs.roofType}`,
+          titleBadge: `${badgeDims}  •  ${specs.roofType} PEB`,
+          watermarkText: 'UNIVERSE  •  UPEB by M.G. INDUSTRIES  •  9752556113',
+          centerWatermarkText: 'UNIVERSE',
+          centerWatermarkSubtitle: 'STRENGTHENING THE UNIVERSE',
+          includeWatermark: includeExportWatermark,
+          onProgress: (pct) => setVideoRecordProgress(pct),
+          signal: abortController.signal,
+        }
+      );
+
+      const file = new File([blob], filename, { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      readyVideoUrlRef.current = url;
+
+      if (mode === 'download') {
+        triggerVideoDownload(url, filename);
+        setTimeout(() => {
+          if (readyVideoUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            readyVideoUrlRef.current = null;
+          }
+        }, 2000);
+        return;
+      }
+
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({
+            title: `360° Auto-Rotation Video (${specs.width}m × ${specs.length}m PEB)`,
+            text: '360° turntable showcase video of the proposed PEB structure.',
+            files: [file],
+          });
+          clearReadyVideo();
+        } catch (shareErr: any) {
+          if (shareErr?.name !== 'AbortError' && !shareErr?.message?.includes('Share canceled')) {
+            // Browser gesture window expired during the 14s recording: present one-tap Share/Download chip so native Share works cleanly
+            setReadyVideo({ blob, file, url, filename });
+          } else {
+            clearReadyVideo();
+          }
+        }
+      } else {
+        triggerVideoDownload(url, filename);
+        setTimeout(() => {
+          if (readyVideoUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            readyVideoUrlRef.current = null;
+          }
+        }, 2000);
+      }
+    } catch (err: any) {
+      if (err?.name !== 'AbortError' && !err?.message?.includes('Recording canceled')) {
+        console.error('Error recording 360° auto-rotation video:', err);
+      }
+    } finally {
+      videoAbortRef.current = null;
+      setIsRecordingVideo(false);
+      setVideoRecordProgress(0);
+    }
+  };
+
+  const arVrSpecsSummary =
+    dimensionUnit === 'ft'
+      ? `${(specs.width * 3.28084).toFixed(1)}ft × ${(specs.length * 3.28084).toFixed(1)}ft × ${(specs.eaveHeight * 3.28084).toFixed(1)}ft • ${specs.roofType}`
+      : `${specs.width}m × ${specs.length}m × ${specs.eaveHeight}m • ${specs.roofType}`;
+
+  const isImmersiveShell = isFullscreen || viewMode !== '3d';
+  const showInteriorLight =
+    (viewMode === '3d' && isInside) ||
+    (viewMode === 'vr' && (vrWaypoint === 'inside' || vrWaypoint === 'truss'));
+
   return (
-    <div ref={containerRef} className={isFullscreen ? "fixed inset-0 z-50 bg-slate-50 flex flex-col cursor-grab active:cursor-grabbing" : "relative w-full h-[50vh] md:h-[60vh] lg:h-[70vh] min-h-[400px] max-h-[800px] bg-slate-50 cursor-grab active:cursor-grabbing"}>
-      <div className="absolute top-4 inset-x-4 z-10 flex flex-wrap justify-between gap-2 pointer-events-none">
-        <div className="flex bg-white/95 shadow-sm rounded-lg p-1 border border-slate-200 pointer-events-auto">
+    <div
+      ref={containerRef}
+      className={
+        isImmersiveShell
+          ? `fixed inset-0 z-50 flex flex-col cursor-grab active:cursor-grabbing ${
+              viewMode !== '3d' ? 'bg-slate-950' : 'bg-slate-50'
+            }`
+          : 'relative w-full h-[50vh] md:h-[60vh] lg:h-[70vh] min-h-[400px] max-h-[800px] bg-slate-50 cursor-grab active:cursor-grabbing'
+      }
+    >
+      {/* Live Camera Passthrough Backdrop in AR Mode */}
+      {viewMode === 'ar' && (
+        <ARCameraBackdrop
+          facingMode={arFacingMode}
+          videoRef={arVideoRef}
+          retryNonce={arCameraRetryNonce}
+          onStatusChange={(st) => setArCameraStatus(st)}
+        />
+      )}
+
+      {/* Standard 3D Toolbar (Hidden while in full-screen AR or VR mode) */}
+      {viewMode === '3d' && (
+      <div className="absolute top-4 inset-x-4 z-20 flex flex-wrap justify-between gap-2 pointer-events-none">
+        <div className="flex items-center bg-white shadow-sm rounded-lg p-1 border border-slate-200 pointer-events-auto">
           <button
+            type="button"
             onClick={() => setIsInside(false)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${!isInside ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${!isInside ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
           >
             Outside
           </button>
           <button
+            type="button"
             onClick={() => setIsInside(true)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${isInside ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${isInside ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
           >
             Inside
           </button>
+          <div className="w-px h-4 bg-slate-200 mx-1" />
+          <button
+            type="button"
+            onClick={handleEnterAR}
+            className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md text-sky-700 hover:bg-sky-50 hover:text-sky-800 transition-colors"
+            title="Open Augmented Reality (AR) Live Camera Site View"
+          >
+            <Scan className="w-3.5 h-3.5" />
+            <span>AR</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleEnterVR}
+            className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md text-indigo-700 hover:bg-indigo-50 hover:text-indigo-800 transition-colors"
+            title="Open Virtual Reality (VR) 360° & Cardboard Stereo View"
+          >
+            <Glasses className="w-3.5 h-3.5" />
+            <span>VR</span>
+          </button>
+          {gamepadInfo.connected && (
+            <span
+              className="ml-1 inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded bg-emerald-50 text-emerald-700 border border-emerald-200"
+              title={`Joystick connected: ${gamepadInfo.name} (Left stick orbits, Right stick zooms/pans, A toggles Inside/Outside, Y resets view)`}
+            >
+              <Gamepad2 className="w-3 h-3" />
+              <span className="hidden md:inline">Joystick</span>
+            </span>
+          )}
         </div>
         
-        <div className="flex flex-wrap gap-2 pointer-events-auto">
+        <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
+          <button
+            type="button"
+            onClick={() =>
+              setSelectedProduct((prev) => (prev ? null : buildOverviewSpecs()))
+            }
+            className={`flex items-center gap-1.5 px-3 py-1.5 border text-xs font-medium rounded-md shadow-sm transition-colors ${
+              selectedProduct
+                ? 'bg-blue-600 border-blue-700 text-white hover:bg-blue-700'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+            title="Inspect Product Specifications"
+          >
+            <Info className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Specs</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setColorLocked((prev) => !prev)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 border text-xs font-medium rounded-md shadow-sm transition-colors ${
+              colorLocked
+                ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+            title={colorLocked ? 'Unlock color modifications' : 'Lock color modifications'}
+          >
+            {colorLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">{colorLocked ? 'Colors Locked' : 'Lock Colors'}</span>
+          </button>
           <button
             onClick={toggleFullscreen}
-            className="flex items-center gap-2 px-3 py-1.5 bg-white/95 border border-slate-200 text-slate-700 text-xs font-medium rounded-md shadow-sm hover:bg-white hover:text-slate-900 transition-colors"
+            className="flex items-center gap-2 px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md shadow-sm hover:bg-slate-50 hover:text-slate-900 transition-colors"
           >
             {isFullscreen ? <Minimize className="w-3.5 h-3.5" /> : <Maximize className="w-3.5 h-3.5" />}
             <span className="hidden sm:inline">{isFullscreen ? 'Exit Full Screen' : 'Fit to Screen'}</span>
           </button>
           <button
-            onClick={() => setPanelColors({})}
-            className="flex items-center gap-2 px-3 py-1.5 bg-white/95 border border-slate-200 text-slate-700 text-xs font-medium rounded-md shadow-sm hover:bg-white hover:text-slate-900 transition-colors"
+            disabled={colorLocked}
+            onClick={() => {
+              if (!colorLocked) setPanelColors({});
+            }}
+            className={`flex items-center gap-2 px-3 py-1.5 border text-xs font-medium rounded-md shadow-sm transition-colors ${
+              colorLocked
+                ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+            title={colorLocked ? 'Unlock colors to reset' : 'Reset individual sheet color overrides'}
           >
             <Paintbrush className="w-3.5 h-3.5" />
-            Reset Colors
+            <span className="hidden sm:inline">Reset Colors</span>
           </button>
-          <button
-            onClick={handleShare}
-            className="flex items-center gap-2 px-3 py-1.5 bg-white/95 border border-slate-200 text-slate-700 text-xs font-medium rounded-md shadow-sm hover:bg-white hover:text-slate-900 transition-colors"
-          >
-            <Share2 className="w-3.5 h-3.5" />
-            Share View
-          </button>
+
+          {/* Unified Share & Download Export Menu with Universe Watermark Toggle */}
+          <div ref={shareMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                if (isRecordingVideo) {
+                  videoAbortRef.current?.abort();
+                } else if (!isExportingHtml) {
+                  setShareMenuOpen((prev) => !prev);
+                }
+              }}
+              disabled={isExportingHtml}
+              className={`flex items-center gap-1.5 px-3 py-1.5 border text-xs font-semibold rounded-md shadow-sm transition-colors ${
+                isRecordingVideo
+                  ? 'bg-rose-600 border-rose-700 text-white hover:bg-rose-700'
+                  : isExportingHtml
+                  ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-wait'
+                  : shareMenuOpen
+                  ? 'bg-slate-900 border-slate-900 text-white'
+                  : 'bg-white border-blue-200 text-blue-700 hover:bg-blue-50 hover:text-blue-800'
+              }`}
+              title={
+                isRecordingVideo
+                  ? 'Click to stop 360° video recording'
+                  : 'Share or download 3D Image, 360° Video, or Interactive HTML (with or without watermark)'
+              }
+            >
+              {isRecordingVideo ? (
+                <>
+                  <Video className="w-3.5 h-3.5" />
+                  <span>Recording {videoRecordProgress}% (Stop)</span>
+                </>
+              ) : isExportingHtml ? (
+                <>
+                  <FileCode className="w-3.5 h-3.5" />
+                  <span>Exporting 3D...</span>
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Share / Download</span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${shareMenuOpen ? 'rotate-180' : ''}`} />
+                </>
+              )}
+            </button>
+
+            {shareMenuOpen && (
+              <div className="absolute right-0 mt-2 w-72 bg-white border border-slate-200 rounded-xl shadow-xl p-3 z-30 text-left space-y-2.5">
+                {/* Watermark ON / OFF Option */}
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800">Include &ldquo;Universe&rdquo; Watermark</div>
+                    <div className="text-[11px] text-slate-500">
+                      {includeExportWatermark ? 'Applied to Image, Video & HTML' : 'Clean export without watermark'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={includeExportWatermark}
+                    onClick={() => setIncludeExportWatermark((prev) => !prev)}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      includeExportWatermark ? 'bg-blue-600' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                        includeExportWatermark ? 'translate-x-4.5' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Image Snapshot Row */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ImageIcon className="w-4 h-4 text-slate-600 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800">3D View Image</div>
+                      <div className="text-[10px] text-slate-500">PNG Snapshot</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleShare('share')}
+                      className="px-2 py-1 text-[11px] font-medium rounded-md bg-slate-100 hover:bg-slate-200 text-slate-800 transition-colors"
+                    >
+                      Share
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShare('download')}
+                      className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md bg-slate-900 hover:bg-slate-800 text-white transition-colors"
+                      title="Download PNG Image"
+                    >
+                      <Download className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* 360 Video Row */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Video className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800">360° Rotation Video</div>
+                      <div className="text-[10px] text-slate-500">HD Full-View Turntable</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleShare3DVideo('share')}
+                      className="px-2 py-1 text-[11px] font-medium rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors"
+                    >
+                      Share
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShare3DVideo('download')}
+                      className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+                      title="Download 360° Video"
+                    >
+                      <Download className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Interactive 3D HTML Row */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileCode className="w-4 h-4 text-blue-600 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-800">Interactive 3D HTML</div>
+                      <div className="text-[10px] text-slate-500">Offline 3D Viewer File</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleShare3DHtml('share')}
+                      className="px-2 py-1 text-[11px] font-medium rounded-md bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 transition-colors"
+                    >
+                      Share
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShare3DHtml('download')}
+                      className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md bg-blue-600 hover:bg-blue-700 text-white transition-colors"
+                      title="Download Interactive 3D HTML"
+                    >
+                      <Download className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
+      )}
+
+      {/* AR Mode HUD */}
+      {viewMode === 'ar' && (
+        <ArOverlayHud
+          specsSummary={arVrSpecsSummary}
+          arState={arState}
+          setArState={setArState}
+          cameraStatus={arCameraStatus}
+          facingMode={arFacingMode}
+          onFlipCamera={() => setArFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
+          onRetryCamera={() => setArCameraRetryNonce((n) => n + 1)}
+          xrArSupported={xrSupport.ar}
+          xrActive={xrSessionActive}
+          onLaunchWebXRAr={() => handleLaunchWebXR('immersive-ar')}
+          onCaptureArPhoto={handleCaptureArPhoto}
+          gamepadInfo={gamepadInfo}
+          onExit={handleExitArVr}
+        />
+      )}
+
+      {/* VR Mode HUD */}
+      {viewMode === 'vr' && (
+        <VrOverlayHud
+          specsSummary={arVrSpecsSummary}
+          waypoint={vrWaypoint}
+          onSelectWaypoint={(wp) => {
+            setVrWaypoint(wp);
+            setVrWaypointNonce((n) => n + 1);
+          }}
+          vrStereo={vrStereo}
+          onToggleStereo={() => setVrStereo((s) => !s)}
+          ipdMm={vrIpdMm}
+          setIpdMm={setVrIpdMm}
+          gyroEnabled={vrGyroEnabled}
+          gyroMessage={vrGyroMsg}
+          onToggleGyro={handleToggleVrGyro}
+          xrVrSupported={xrSupport.vr}
+          xrActive={xrSessionActive}
+          onLaunchWebXRVr={() => handleLaunchWebXR('immersive-vr')}
+          moveStateRef={vrMoveStateRef}
+          hudHidden={vrHudHidden}
+          setHudHidden={setVrHudHidden}
+          gamepadInfo={gamepadInfo}
+          onExit={handleExitArVr}
+        />
+      )}
+
+      {readyVideo && (
+        <div className="absolute bottom-14 left-4 z-20 flex items-center gap-2 bg-slate-900/95 text-white px-3 py-2 rounded-lg shadow-lg border border-slate-700 text-xs">
+          <Video className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span className="font-medium">360° Video Ready</span>
+          <button
+            type="button"
+            onClick={handleShareReadyVideo}
+            className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+          >
+            Share
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              triggerVideoDownload(readyVideo.url, readyVideo.filename);
+              clearReadyVideo();
+            }}
+            className="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-100 font-medium transition-colors"
+          >
+            Download
+          </button>
+          <button
+            type="button"
+            onClick={clearReadyVideo}
+            className="p-1 text-slate-400 hover:text-white transition-colors"
+            title="Dismiss"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {contextLost && (
         <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-50/90 p-6 text-center">
@@ -5918,9 +14350,15 @@ function Building3DVisualizer({ specs, dimensionUnit, panelColors, setPanelColor
         <Canvas
           key={`peb_canvas_${canvasRetryKey}`}
           id="peb-3d-canvas"
+          className={viewMode !== '3d' ? 'relative z-10' : ''}
           dpr={[1, 1.25]}
           shadows
-          gl={{ antialias: true, powerPreference: 'default', failIfMajorPerformanceCaveat: false }}
+          gl={{ alpha: true, antialias: true, powerPreference: 'default', failIfMajorPerformanceCaveat: false }}
+          onPointerMissed={() => {
+            if (viewMode === '3d') {
+              setSelectedProduct(buildOverviewSpecs());
+            }
+          }}
           onCreated={({ gl, scene, camera }) => {
             r3fStateRef.current = { gl, scene, camera };
             contextCleanupRef.current?.();
@@ -5940,60 +14378,150 @@ function Building3DVisualizer({ specs, dimensionUnit, panelColors, setPanelColor
           }}
           camera={{ position: [specs.width * 1.5, specs.eaveHeight * 2, specs.length * 1.5], fov: 45 }}
         >
-          <CameraManager isInside={isInside} specs={specs} />
-          <ambientLight intensity={weatherType === 'storm' ? 0.3 : (weatherType === 'rain' ? 0.5 : (isInside ? 0.8 : 0.7))} />
-          {isInside && <pointLight position={[0, specs.eaveHeight / 2, specs.length / 2]} intensity={2.0} distance={Math.max(specs.width, specs.length) * 2} decay={1.5} />}
-          <directionalLight position={[20, 30, 20]} intensity={weatherType === 'storm' ? 0.4 : (weatherType === 'rain' ? 0.6 : 1.2)} castShadow shadow-bias={-0.0005} shadow-mapSize={[1024, 1024]}>
-            <orthographicCamera attach="shadow-camera" args={[-Math.max(specs.width, specs.length, 20), Math.max(specs.width, specs.length, 20), Math.max(specs.width, specs.length, 20), -Math.max(specs.width, specs.length, 20), 0.1, 100]} />
-          </directionalLight>
-          <directionalLight position={[-10, 10, -10]} intensity={weatherType === 'storm' ? 0.2 : (weatherType === 'rain' ? 0.3 : 0.5)} />
-          <StudioEnvironment intensity={weatherType === 'storm' ? 0.3 : (weatherType === 'rain' ? 0.5 : 0.9)} />
+          <Canvas3DResourcesProvider>
+            {viewMode === '3d' && (
+              <>
+                <CameraManager isInside={isInside} specs={specs} />
+                <Gamepad3DController
+                  controlsRef={controlsRef}
+                  isInside={isInside}
+                  onToggleInside={() => setIsInside((v) => !v)}
+                  onResetView={handleReset3DCamera}
+                />
+              </>
+            )}
+            {viewMode === 'ar' && (
+              <ARSceneController
+                width={specs.width}
+                length={specs.length}
+                eaveHeight={specs.eaveHeight}
+                arState={arState}
+                setArState={setArState}
+                controlsRef={controlsRef}
+                onCapturePhoto={handleCaptureArPhoto}
+              />
+            )}
+            {viewMode === 'vr' && (
+              <>
+                <VRSceneEnvironment weatherType={weatherType} width={specs.width} length={specs.length} />
+                <VRWalkthroughController
+                  waypoint={vrWaypoint}
+                  waypointNonce={vrWaypointNonce}
+                  width={specs.width}
+                  length={specs.length}
+                  eaveHeight={specs.eaveHeight}
+                  gyroEnabled={vrGyroEnabled}
+                  moveStateRef={vrMoveStateRef}
+                  onCycleWaypoint={handleCycleVrWaypoint}
+                  onToggleStereo={() => setVrStereo((s) => !s)}
+                  onRecenter={() => setVrWaypointNonce((n) => n + 1)}
+                  onToggleHud={() => setVrHudHidden((h) => !h)}
+                />
+                {vrStereo && <StereoVRRenderer enabled={vrStereo} ipdMm={vrIpdMm} />}
+              </>
+            )}
+            <ambientLight intensity={weatherType === 'storm' ? 0.35 : (weatherType === 'rain' ? 0.55 : (showInteriorLight ? 0.95 : 0.75))} />
+            {showInteriorLight && <pointLight position={[0, specs.eaveHeight / 2, specs.length / 2]} intensity={2.4} distance={Math.max(specs.width, specs.length) * 2.2} decay={1.4} />}
+            {viewMode === 'vr' && (
+              <pointLight position={[0, Math.max(2.5, specs.eaveHeight * 0.75), 0]} intensity={1.8} distance={Math.max(specs.width, specs.length) * 2.4} decay={1.4} />
+            )}
+            <directionalLight position={[20, 30, 20]} intensity={weatherType === 'storm' ? 0.45 : (weatherType === 'rain' ? 0.65 : 1.25)} castShadow shadow-bias={-0.0005} shadow-mapSize={[1024, 1024]}>
+              <orthographicCamera attach="shadow-camera" args={[-Math.max(specs.width, specs.length, 20), Math.max(specs.width, specs.length, 20), Math.max(specs.width, specs.length, 20), -Math.max(specs.width, specs.length, 20), 0.1, 100]} />
+            </directionalLight>
+            <directionalLight position={[-10, 10, -10]} intensity={weatherType === 'storm' ? 0.25 : (weatherType === 'rain' ? 0.35 : 0.6)} />
+            <StudioEnvironment intensity={weatherType === 'storm' ? 0.35 : (weatherType === 'rain' ? 0.55 : 0.95)} />
 
-          {weatherType === 'storm' && <LightningController />}
-          <WeatherEffects weatherType={weatherType} specs={specs} />
-          {!isInside && <ForceVectorArrows weatherType={weatherType} specs={specs} />}
+            {weatherType === 'storm' && <LightningController />}
+            {viewMode !== 'ar' && <WeatherEffects weatherType={weatherType} specs={specs} />}
+            {viewMode === '3d' && !isInside && <ForceVectorArrows weatherType={weatherType} specs={specs} />}
 
-          <Bounds margin={1.2}>
-            {!isInside && <UpdateBounds specs={specs} />}
-            <Building3DModel specs={specs} panelColors={panelColors} setPanelColors={setPanelColors} framingOnly={framingOnly} weatherType={weatherType} />
-          </Bounds>
+            <Bounds margin={1.2}>
+              {viewMode === '3d' && !isInside && <UpdateBounds specs={specs} />}
+              <group
+                position={viewMode === 'ar' ? [arState.offsetX, arState.elevation, arState.offsetZ] : [0, 0, 0]}
+                rotation={viewMode === 'ar' ? [0, (arState.rotationDeg * Math.PI) / 180, 0] : [0, 0, 0]}
+                scale={viewMode === 'ar' ? arState.scale : 1}
+              >
+                <group ref={buildingGroupRef}>
+                  <Building3DModel
+                    specs={specs}
+                    dimensionUnit={dimensionUnit}
+                    panelColors={panelColors}
+                    setPanelColors={setPanelColors}
+                    framingOnly={framingOnly}
+                    weatherType={weatherType}
+                    onSelectProduct={(prod) => {
+                      if (viewMode === '3d') {
+                        setSelectedProduct(prod);
+                      }
+                    }}
+                  />
+                </group>
+              </group>
+            </Bounds>
 
-          {/* Precision Guidelines / Dimensions */}
-          {!isInside && (
-            <group>
-              {/* Width Dimension */}
-              <DimensionLine3D points={[[-specs.width / 2, 0.1, specs.length / 2 + 1], [specs.width / 2, 0.1, specs.length / 2 + 1]]} color="#3b82f6" />
-              <DimensionLine3D points={[[-specs.width / 2, 0.1, specs.length / 2 + 0.5], [-specs.width / 2, 0.1, specs.length / 2 + 1.5]]} color="#3b82f6" />
-              <DimensionLine3D points={[[specs.width / 2, 0.1, specs.length / 2 + 0.5], [specs.width / 2, 0.1, specs.length / 2 + 1.5]]} color="#3b82f6" />
-              <Text position={[0, 0.1, specs.length / 2 + 1.5]} rotation={[-Math.PI / 2, 0, 0]} fontSize={Math.max(1, specs.width * 0.05)} color="#1e293b" anchorX="center" anchorY="top">
-                {dimensionUnit === 'ft' ? (specs.width * 3.28084).toFixed(2) : specs.width}{dimensionUnit === 'ft' ? 'ft' : 'm'} Width
-              </Text>
+            {/* Precision Guidelines / Dimensions */}
+            {viewMode === '3d' && !isInside && (
+              <group>
+                {/* Width Dimension */}
+                <DimensionLine3D points={[[-specs.width / 2, 0.1, specs.length / 2 + 1], [specs.width / 2, 0.1, specs.length / 2 + 1]]} color="#3b82f6" />
+                <DimensionLine3D points={[[-specs.width / 2, 0.1, specs.length / 2 + 0.5], [-specs.width / 2, 0.1, specs.length / 2 + 1.5]]} color="#3b82f6" />
+                <DimensionLine3D points={[[specs.width / 2, 0.1, specs.length / 2 + 0.5], [specs.width / 2, 0.1, specs.length / 2 + 1.5]]} color="#3b82f6" />
+                <Text position={[0, 0.1, specs.length / 2 + 1.5]} rotation={[-Math.PI / 2, 0, 0]} fontSize={Math.max(1, specs.width * 0.05)} color="#1e293b" anchorX="center" anchorY="top">
+                  {dimensionUnit === 'ft' ? (specs.width * 3.28084).toFixed(2) : specs.width}{dimensionUnit === 'ft' ? 'ft' : 'm'} Width
+                </Text>
 
-              {/* Length Dimension */}
-              <DimensionLine3D points={[[specs.width / 2 + 1, 0.1, specs.length / 2], [specs.width / 2 + 1, 0.1, -specs.length / 2]]} color="#3b82f6" />
-              <DimensionLine3D points={[[specs.width / 2 + 0.5, 0.1, specs.length / 2], [specs.width / 2 + 1.5, 0.1, specs.length / 2]]} color="#3b82f6" />
-              <DimensionLine3D points={[[specs.width / 2 + 0.5, 0.1, -specs.length / 2], [specs.width / 2 + 1.5, 0.1, -specs.length / 2]]} color="#3b82f6" />
-              <Text position={[specs.width / 2 + 1.5, 0.1, 0]} rotation={[-Math.PI / 2, 0, Math.PI / 2]} fontSize={Math.max(1, Math.min(specs.length * 0.05, 3))} color="#1e293b" anchorX="center" anchorY="bottom">
-                {dimensionUnit === 'ft' ? (specs.length * 3.28084).toFixed(2) : specs.length}{dimensionUnit === 'ft' ? 'ft' : 'm'} Length
-              </Text>
+                {/* Length Dimension */}
+                <DimensionLine3D points={[[specs.width / 2 + 1, 0.1, specs.length / 2], [specs.width / 2 + 1, 0.1, -specs.length / 2]]} color="#3b82f6" />
+                <DimensionLine3D points={[[specs.width / 2 + 0.5, 0.1, specs.length / 2], [specs.width / 2 + 1.5, 0.1, specs.length / 2]]} color="#3b82f6" />
+                <DimensionLine3D points={[[specs.width / 2 + 0.5, 0.1, -specs.length / 2], [specs.width / 2 + 1.5, 0.1, -specs.length / 2]]} color="#3b82f6" />
+                <Text position={[specs.width / 2 + 1.5, 0.1, 0]} rotation={[-Math.PI / 2, 0, Math.PI / 2]} fontSize={Math.max(1, Math.min(specs.length * 0.05, 3))} color="#1e293b" anchorX="center" anchorY="bottom">
+                  {dimensionUnit === 'ft' ? (specs.length * 3.28084).toFixed(2) : specs.length}{dimensionUnit === 'ft' ? 'ft' : 'm'} Length
+                </Text>
 
-              {/* Eave Height Dimension */}
-              <DimensionLine3D points={[[-specs.width / 2 - 1, 0, specs.length / 2], [-specs.width / 2 - 1, specs.eaveHeight, specs.length / 2]]} color="#3b82f6" />
-              <DimensionLine3D points={[[-specs.width / 2 - 1.5, 0, specs.length / 2], [-specs.width / 2 - 0.5, 0, specs.length / 2]]} color="#3b82f6" />
-              <DimensionLine3D points={[[-specs.width / 2 - 1.5, specs.eaveHeight, specs.length / 2], [-specs.width / 2 - 0.5, specs.eaveHeight, specs.length / 2]]} color="#3b82f6" />
-              <Text position={[-specs.width / 2 - 1.5, specs.eaveHeight / 2, specs.length / 2]} rotation={[0, -Math.PI / 2, 0]} fontSize={Math.max(1, Math.min(specs.eaveHeight * 0.15, 3))} color="#1e293b" anchorX="center" anchorY="bottom">
-                {dimensionUnit === 'ft' ? (specs.eaveHeight * 3.28084).toFixed(2) : specs.eaveHeight}{dimensionUnit === 'ft' ? 'ft' : 'm'} Height
-              </Text>
-            </group>
-          )}
+                {/* Eave Height Dimension */}
+                <DimensionLine3D points={[[-specs.width / 2 - 1, 0, specs.length / 2], [-specs.width / 2 - 1, specs.eaveHeight, specs.length / 2]]} color="#3b82f6" />
+                <DimensionLine3D points={[[-specs.width / 2 - 1.5, 0, specs.length / 2], [-specs.width / 2 - 0.5, 0, specs.length / 2]]} color="#3b82f6" />
+                <DimensionLine3D points={[[-specs.width / 2 - 1.5, specs.eaveHeight, specs.length / 2], [-specs.width / 2 - 0.5, specs.eaveHeight, specs.length / 2]]} color="#3b82f6" />
+                <Text position={[-specs.width / 2 - 1.5, specs.eaveHeight / 2, specs.length / 2]} rotation={[0, -Math.PI / 2, 0]} fontSize={Math.max(1, Math.min(specs.eaveHeight * 0.15, 3))} color="#1e293b" anchorX="center" anchorY="bottom">
+                  {dimensionUnit === 'ft' ? (specs.eaveHeight * 3.28084).toFixed(2) : specs.eaveHeight}{dimensionUnit === 'ft' ? 'ft' : 'm'} Height
+                </Text>
+              </group>
+            )}
 
-          {!isInside && <GroundContactShadow width={specs.width} length={specs.length} />}
-          <OrbitControls makeDefault enableZoom={true} enablePan={true} minPolarAngle={0} maxPolarAngle={isInside ? Math.PI : Math.PI / 2 - 0.05} target={[0, specs.eaveHeight / 2, 0]} />
+            {viewMode === '3d' && !isInside && <GroundContactShadow width={specs.width} length={specs.length} />}
+            {viewMode !== 'vr' && (
+              <OrbitControls
+                ref={controlsRef}
+                makeDefault
+                enabled={viewMode === 'ar' ? !arState.locked : true}
+                enableZoom={true}
+                enablePan={true}
+                minPolarAngle={0}
+                maxPolarAngle={viewMode === '3d' && isInside ? Math.PI : Math.PI / 2 - 0.05}
+                target={[0, specs.eaveHeight / 2, 0]}
+              />
+            )}
+          </Canvas3DResourcesProvider>
         </Canvas>
       </WebGLErrorBoundary>
-      <div className="absolute bottom-4 right-4 z-10 pointer-events-none opacity-60 bg-white/60 px-2 py-1 rounded">
-        <p className="text-xs font-semibold text-slate-800">UPEB by M.G. INDUSTRIES<br/>9752556113</p>
-      </div>
+      {viewMode === '3d' && isFullscreen && selectedProduct && (
+        <ProductSpecsInspectorPanel
+          selectedProduct={selectedProduct}
+          specs={specs}
+          setSpecs={setSpecs}
+          panelColors={panelColors}
+          setPanelColors={setPanelColors}
+          colorLocked={colorLocked}
+          setColorLocked={setColorLocked}
+          onClose={() => setSelectedProduct(null)}
+        />
+      )}
+      {viewMode === '3d' && (
+        <div className="absolute bottom-4 right-4 z-10 pointer-events-none opacity-60 bg-white/60 px-2 py-1 rounded">
+          <p className="text-xs font-semibold text-slate-800">UPEB by M.G. INDUSTRIES<br/>9752556113</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -8669,48 +17197,102 @@ function MaterialVisualizer({ primary, secondary, hardware }: { primary: number;
   );
 }
 
-function RALInput({ value, onChange }: { value: string, onChange: (val: string) => void }) {
-  const [text, setText] = useState("");
+function RALInput({
+  value,
+  onChange,
+  disabled = false,
+  placeholder = 'RAL / #Hex',
+}: {
+  value: string;
+  onChange: (val: string) => void;
+  disabled?: boolean;
+  placeholder?: string;
+}) {
+  const [text, setText] = useState(() => getShortColorCode(value));
+  const [invalid, setInvalid] = useState(false);
+
+  useEffect(() => {
+    setText(getShortColorCode(value));
+    setInvalid(false);
+  }, [value]);
+
+  const tryApply = (raw: string) => {
+    if (disabled) return;
+    const resolved = resolveColorCodeInput(raw);
+    if (resolved) {
+      setInvalid(false);
+      onChange(resolved.hex);
+      return true;
+    }
+    return false;
+  };
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (disabled) return;
     const val = e.target.value;
     setText(val);
-    
-    const ralMatch = val.match(/(?:RAL\s*)?(\d{4})/i);
-    if (ralMatch) {
-      const code = ralMatch[1];
-      const found = STANDARD_COLORS.find(c => c.name.includes(code));
-      if (found) {
-        onChange(found.hex);
+    setInvalid(false);
+    // Live-apply full 4-digit RAL or 6-digit Hex codes immediately
+    const trimmed = val.trim();
+    if (/^(?:RAL\s*[-:]?\s*)?\d{4}$/i.test(trimmed) || /^#?[0-9a-fA-F]{6}$/.test(trimmed)) {
+      tryApply(trimmed);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!tryApply(text) && text.trim() !== '') {
+        setInvalid(true);
       }
-    } else if (/^#(?:[0-9a-fA-F]{3}){1,2}$/.test(val)) {
-      onChange(val);
     }
   };
 
   const handleBlur = () => {
-    // If text is not empty and doesn't match a color, clear it or show error
-    // For now, we'll just clear it if it didn't match to reset visual state slightly
-    // but better to leave it so user knows what they typed
+    if (disabled) return;
+    if (!text.trim()) {
+      setText(getShortColorCode(value));
+      setInvalid(false);
+      return;
+    }
+    if (!tryApply(text)) {
+      setInvalid(true);
+    }
   };
 
   return (
-    <div className="flex items-center gap-2 ml-2 border-l border-slate-200 pl-2">
-      <input 
-        type="text" 
+    <div className="flex items-center gap-1.5 ml-2 border-l border-slate-200 pl-2">
+      <input
+        type="text"
         value={text}
+        disabled={disabled}
         onChange={handleChange}
+        onKeyDown={handleKeyDown}
         onBlur={handleBlur}
-        placeholder="e.g. 5012"
-        className="w-20 text-xs border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-blue-500 bg-slate-50"
+        placeholder={placeholder}
+        title={disabled ? 'Color modifications are locked' : 'Enter RAL code (e.g. RAL 5012, 7016) or Hex (#0089b6)'}
+        className={`w-24 text-xs border rounded px-2 py-1 focus:outline-none focus:ring-1 ${
+          disabled
+            ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+            : invalid
+            ? 'border-amber-400 bg-amber-50 text-slate-800 focus:ring-amber-500'
+            : 'border-slate-300 bg-slate-50 text-slate-800 focus:ring-blue-500'
+        }`}
       />
-      <div className="w-6 h-6 rounded-full border border-slate-300 overflow-hidden relative shadow-sm shrink-0">
-        <input 
-          type="color" 
-          value={value}
-          onChange={(e) => { onChange(e.target.value); setText(""); }}
-          className="absolute inset-[-10px] w-10 h-10 cursor-pointer p-0 border-0"
-          title="Custom Color"
+      <div
+        className={`w-6 h-6 rounded-full border overflow-hidden relative shadow-sm shrink-0 ${
+          disabled ? 'border-slate-200 opacity-50 cursor-not-allowed' : 'border-slate-300'
+        }`}
+      >
+        <input
+          type="color"
+          disabled={disabled}
+          value={value && value.startsWith('#') ? normalizeHexColor(value) : '#0089b6'}
+          onChange={(e) => {
+            if (!disabled) onChange(e.target.value);
+          }}
+          className="absolute inset-[-10px] w-10 h-10 cursor-pointer disabled:cursor-not-allowed p-0 border-0"
+          title={disabled ? 'Color modifications are locked' : `Custom Color (${getColorDisplayName(value)})`}
         />
       </div>
     </div>
@@ -8941,6 +17523,14 @@ const WIZARD_STEPS = [
 const WIZARD_KEYS = WIZARD_STEPS.map(s => s.id);
 
 export default function App() {
+  const [floatingChatOpen, setFloatingChatOpen] = useState(false);
+  const [floatingChatHover, setFloatingChatHover] = useState(false);
+  const {
+    isImmersive: hideFloatingChatCompletely,
+    isAutoHidden: floatingChatAutoHidden,
+    revealBubbles: revealFloatingChatBubbles,
+  } = useAutoHideFloatingBubbles(floatingChatOpen || floatingChatHover);
+
   const [specs, setSpecs] = useState<ProjectSpecs>({
     width: 30,
     length: 60,
@@ -9010,6 +17600,8 @@ export default function App() {
 
   const [configTab, setConfigTab] = useState('project');
   const [panelColors, setPanelColors] = useState<Record<string, string>>({});
+  const [colorLocked, setColorLocked] = useState<boolean>(false);
+  const [selectedProduct, setSelectedProduct] = useState<SelectedProductInfo | null>(null);
   const [activePhase, setActivePhase] = useState<Phase>('planning');
   const [projectName, setProjectName] = useState('Alpha Warehouse');
   const [dimensionUnit, setDimensionUnit] = useState<'m' | 'ft'>('m');
@@ -9037,8 +17629,16 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [savedProjects, setSavedProjects] = useState<SavedProject[]>([]);
   const [showSavedProjectsModal, setShowSavedProjectsModal] = useState(false);
+  const [showPlotLayoutModal, setShowPlotLayoutModal] = useState(false);
   const [isSavingToCloud, setIsSavingToCloud] = useState(false);
   const [cloudSaveMessage, setCloudSaveMessage] = useState<string | null>(null);
+
+  // Coerce any legacy Multi-Sloped Hut state to standard Hut-shaped gable roof
+  useEffect(() => {
+    if (specs.roofType === 'Multi-Sloped Hut') {
+      setSpecs((prev) => ({ ...prev, roofType: 'Hut-shaped' }));
+    }
+  }, [specs.roofType]);
 
   useEffect(() => {
     setUser({ uid: 'local_guest_user', displayName: 'Local User', email: 'local@user.app' });
@@ -9068,7 +17668,13 @@ export default function App() {
 
   const handleLoadProject = (proj: SavedProject) => {
     if (proj.name) setProjectName(proj.name);
-    if (proj.specs) setSpecs(proj.specs);
+    if (proj.specs) {
+      const loadedSpecs = { ...proj.specs };
+      if (loadedSpecs.roofType === 'Multi-Sloped Hut') {
+        loadedSpecs.roofType = 'Hut-shaped';
+      }
+      setSpecs(loadedSpecs);
+    }
     setShowSavedProjectsModal(false);
   };
 
@@ -9112,8 +17718,13 @@ export default function App() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [extractedSummary, setExtractedSummary] = useState<string | null>(null);
 
-  // Basic Engineering Estimations
-  const area = specs.width * specs.length;
+  // Basic Engineering Estimations (supports both standard rectangular & configured irregular shed boundaries)
+  const hasIrregularBoundary = !!(
+    specs.irregularBoundary?.enabled &&
+    specs.irregularBoundary.vertices.length >= 3 &&
+    specs.irregularBoundary.areaM2 > 0
+  );
+  const area = hasIrregularBoundary ? specs.irregularBoundary!.areaM2 : specs.width * specs.length;
   // Estimate ~35 kg/m2 for clear span, ~22 kg/m2 for truss frame, ~25 kg/m2 for multi-span (very rough conceptual metric)
   const weightFactor = specs.frameType === 'Clear Span' ? 35 : (specs.frameType === 'Truss' ? 22 : 25);
   const targetSteelWeight = (area * weightFactor) / 1000; // in metric tons
@@ -9149,6 +17760,10 @@ export default function App() {
         const endWallArea = specs.width * specs.eaveHeight + 0.5 * specs.width * roofH;
         calculatedWallArea = specs.length * specs.eaveHeight * 2 + endWallArea * 2;
         avgWallHeight = calculatedWallArea / (2 * (specs.width + specs.length));
+    }
+    if (hasIrregularBoundary && specs.irregularBoundary!.perimeterM > 0) {
+      const rectPerim = Math.max(0.1, 2 * (specs.width + specs.length));
+      calculatedWallArea = calculatedWallArea * (specs.irregularBoundary!.perimeterM / rectPerim);
     }
   }
   const wallArea = calculatedWallArea.toFixed(0);
@@ -9545,6 +18160,65 @@ export default function App() {
     return (colIdx % ratio) === (ratio - 1);
   };
 
+  type SheetSizeBucket = {
+    sizeKey: string;
+    lenMeters: number;
+    label: string;
+    pcs: number;
+    mainPcs: number;
+    altPcs: number;
+    colorCounts: Record<string, number>;
+  };
+
+  const addLengthToBuckets = (
+    bucketMap: Map<string, SheetSizeBucket>,
+    rawLenMeters: number,
+    isAlt: boolean,
+    resolvedColorHex?: string
+  ) => {
+    const safeLen = Math.max(0.1, rawLenMeters);
+    let sizeKey: string;
+    let label: string;
+    let normMeters: number;
+    if (dimensionUnit === 'ft') {
+      const ftRounded = Math.round(safeLen * 3.28084 * 10) / 10;
+      sizeKey = `${ftRounded.toFixed(1)}ft`;
+      label = sizeKey;
+      normMeters = ftRounded * 0.3048;
+    } else {
+      const mRounded = Math.round(safeLen * 20) / 20;
+      sizeKey = `${mRounded.toFixed(2)}m`;
+      label = sizeKey;
+      normMeters = mRounded;
+    }
+    const normColor = normalizeHexColor(
+      resolvedColorHex || (isAlt ? (specs.alternateWallColor || '#d3d3d3') : (specs.wallColor || '#0089b6'))
+    );
+    const existing = bucketMap.get(sizeKey);
+    if (existing) {
+      existing.pcs += 1;
+      if (isAlt) existing.altPcs += 1;
+      else existing.mainPcs += 1;
+      existing.colorCounts[normColor] = (existing.colorCounts[normColor] || 0) + 1;
+    } else {
+      bucketMap.set(sizeKey, {
+        sizeKey,
+        lenMeters: normMeters,
+        label,
+        pcs: 1,
+        mainPcs: isAlt ? 0 : 1,
+        altPcs: isAlt ? 1 : 0,
+        colorCounts: { [normColor]: 1 },
+      });
+    }
+  };
+
+  const sortBuckets = (bucketMap: Map<string, SheetSizeBucket>): SheetSizeBucket[] =>
+    Array.from(bucketMap.values()).sort((a, b) => a.lenMeters - b.lenMeters);
+
+  const wallNameToKeyPrefix = (wallName: string) =>
+    wallName === 'Left' ? 'l' : wallName === 'Right' ? 'r' : wallName === 'Back' ? 'b' : 'f';
+
   const computeOpeningCladdingStats = (openingsList: WallOpeningPlacement[]) => {
     let bottomPcs = 0;
     let bottomLenSum = 0;
@@ -9554,27 +18228,38 @@ export default function App() {
     let topLenSum = 0;
     let topMainPcs = 0;
     let topAltPcs = 0;
+    const bottomMap = new Map<string, SheetSizeBucket>();
+    const topMap = new Map<string, SheetSizeBucket>();
 
     openingsList.forEach((o) => {
       const totalCols = (o.wall === 'Left' || o.wall === 'Right') ? wallSheetsLength : wallSheetsWidth;
+      const sidePrefix = wallNameToKeyPrefix(o.wall);
       if (o.bottomSheetLen > 0.05) {
         const segs = Math.ceil(o.bottomSheetLen / 6);
         const pcLen = segs > 1 ? (o.bottomSheetLen + (segs - 1) * wallOverlap) / segs : o.bottomSheetLen;
         for (let s = 0; s < segs; s++) {
+          const isAlt = isWallColAlt(o.colIdx, totalCols, s);
+          const panelKey = `wall_${sidePrefix}_${o.colIdx}_${s}`;
+          const colHex = getPanelColor(panelKey, specs.wallColor || '#0089b6', 'wall', specs, panelColors);
           bottomPcs++;
           bottomLenSum += pcLen;
-          if (isWallColAlt(o.colIdx, totalCols, s)) bottomAltPcs++;
+          if (isAlt) bottomAltPcs++;
           else bottomMainPcs++;
+          addLengthToBuckets(bottomMap, pcLen, isAlt, colHex);
         }
       }
       if (o.topSheetLen > 0.05) {
         const segs = Math.ceil(o.topSheetLen / 6);
         const pcLen = segs > 1 ? (o.topSheetLen + (segs - 1) * wallOverlap) / segs : o.topSheetLen;
         for (let s = 0; s < segs; s++) {
+          const isAlt = isWallColAlt(o.colIdx, totalCols, s);
+          const panelKey = `wall_${sidePrefix}_${o.colIdx}_${s}`;
+          const colHex = getPanelColor(panelKey, specs.wallColor || '#0089b6', 'wall', specs, panelColors);
           topPcs++;
           topLenSum += pcLen;
-          if (isWallColAlt(o.colIdx, totalCols, s)) topAltPcs++;
+          if (isAlt) topAltPcs++;
           else topMainPcs++;
+          addLengthToBuckets(topMap, pcLen, isAlt, colHex);
         }
       }
     });
@@ -9584,30 +18269,919 @@ export default function App() {
       bottomMainPcs,
       bottomAltPcs,
       avgBottomLen: bottomPcs > 0 ? bottomLenSum / bottomPcs : 0,
+      bottomBuckets: sortBuckets(bottomMap),
       topPcs,
       topMainPcs,
       topAltPcs,
       avgTopLen: topPcs > 0 ? topLenSum / topPcs : 0,
+      topBuckets: sortBuckets(topMap),
     };
   };
 
   const louverCladdingStats = computeOpeningCladdingStats(louverOpenings);
   const windowCladdingStats = computeOpeningCladdingStats(windowOpenings);
 
+  // Rolling Shutter (Gate) top cladding sheets — mirrors Turbo Vent Base Roof Sheeting logic & itemizes varying top sheet lengths
+  const rollingShutterLayout = useMemo(() => getRollingShutterLayout(specs), [specs]);
+  const gateCladdingStats = useMemo(() => {
+    if (!rollingShutterLayout) {
+      return {
+        pcs: 0,
+        mainPcs: 0,
+        altPcs: 0,
+        replacedSideSheets: 0,
+        replacedEndSheets: 0,
+        replacedSideAlt: 0,
+        replacedEndAlt: 0,
+        autoLenMeters: 0,
+        autoLenFt: 0,
+        lenFt: 0,
+        lenMeters: 0,
+        costPerSheet: 0,
+        sizeBuckets: [] as SheetSizeBucket[],
+      };
+    }
+
+    const totalCols = rollingShutterLayout.isSideWall ? wallSheetsLength : wallSheetsWidth;
+    const baseSegs = rollingShutterLayout.isSideWall ? sideWallSegments : endWallSegments;
+    const sidePrefix = wallNameToKeyPrefix(rollingShutterLayout.wall);
+    const isCustomGateLen = specs.gateSheetLengthMode === 'custom' && !!specs.gateSheetLengthFt;
+    let pcs = 0;
+    let mainPcs = 0;
+    let altPcs = 0;
+    let replacedAlt = 0;
+    const gateBucketMap = new Map<string, SheetSizeBucket>();
+
+    rollingShutterLayout.colTopLengths.forEach((colInfo) => {
+      const sheetLenForBucket = isCustomGateLen ? rollingShutterLayout.gateSheetLenMeters : colInfo.pcLen;
+      for (let s = 0; s < colInfo.segs; s++) {
+        const isAlt = isWallColAlt(colInfo.colIdx, totalCols, s);
+        const panelKey = `wall_${sidePrefix}_${colInfo.colIdx}_${s}`;
+        const colHex = getPanelColor(panelKey, specs.wallColor || '#0089b6', 'wall', specs, panelColors);
+        pcs++;
+        if (isAlt) altPcs++;
+        else mainPcs++;
+        addLengthToBuckets(gateBucketMap, sheetLenForBucket, isAlt, colHex);
+      }
+      for (let s = 0; s < baseSegs; s++) {
+        if (isWallColAlt(colInfo.colIdx, totalCols, s)) replacedAlt++;
+      }
+    });
+
+    const replacedTotal = rollingShutterLayout.sheetColsCount * baseSegs;
+    const gateSheetArea = wallEffWidth * rollingShutterLayout.gateSheetLenMeters;
+    const costPerSheet = gateSheetArea * wallUnitCost;
+
+    return {
+      pcs,
+      mainPcs,
+      altPcs,
+      replacedSideSheets: rollingShutterLayout.isSideWall ? replacedTotal : 0,
+      replacedEndSheets: rollingShutterLayout.isSideWall ? 0 : replacedTotal,
+      replacedSideAlt: rollingShutterLayout.isSideWall ? replacedAlt : 0,
+      replacedEndAlt: rollingShutterLayout.isSideWall ? 0 : replacedAlt,
+      autoLenMeters: rollingShutterLayout.autoGateSheetLenMeters,
+      autoLenFt: rollingShutterLayout.autoGateSheetLenFt,
+      lenFt: rollingShutterLayout.gateSheetLenFt,
+      lenMeters: rollingShutterLayout.gateSheetLenMeters,
+      costPerSheet,
+      sizeBuckets: sortBuckets(gateBucketMap),
+    };
+  }, [rollingShutterLayout, wallSheetsLength, wallSheetsWidth, sideWallSegments, endWallSegments, wallEffWidth, wallUnitCost, dimensionUnit, specs, panelColors]);
+
+  // Uniform bottom cladding sheet sizing across all 4 walls; only top cladding sheets vary with roof slope
+  const { itemizedBottomWallBuckets, itemizedSidewallBuckets, itemizedEndwallBuckets } = useMemo(() => {
+    const bottomMap = new Map<string, SheetSizeBucket>();
+    const sideTopMap = new Map<string, SheetSizeBucket>();
+    const endTopMap = new Map<string, SheetSizeBucket>();
+
+    const getEndColHeightAtX = (xVal: number) => {
+      if (specs.roofType === 'Single Slope') {
+        return specs.eaveHeight + (xVal + specs.width / 2) * (specs.roofSlope / 100);
+      } else if (specs.roofType === 'Multi-Sloped Hut') {
+        const h_steep = (specs.width / 4) * (specs.roofSlope * 1.5 / 100);
+        const h_shallow = (specs.width / 4) * (specs.roofSlope * 0.5 / 100);
+        const absX = Math.abs(xVal);
+        if (absX >= specs.width / 4) {
+          return specs.eaveHeight + (specs.width / 2 - absX) * (h_steep / (specs.width / 4));
+        }
+        return specs.eaveHeight + h_steep + (specs.width / 4 - absX) * (h_shallow / (specs.width / 4));
+      } else if (specs.roofType === 'Curved') {
+        const roofH = (specs.width / 2) * (specs.roofSlope / 100) * 1.5;
+        const t = xVal / specs.width + 0.5;
+        return specs.eaveHeight + 4 * roofH * (t - t * t);
+      }
+      const roofH = (specs.width / 2) * (specs.roofSlope / 100);
+      return specs.eaveHeight + (specs.width / 2 - Math.abs(xVal)) * (roofH / (specs.width / 2));
+    };
+
+    const openingColsSet = new Set(wallOpenings.map((o) => `${o.wall}_${o.colIdx}`));
+    const gateColsSet = new Set(
+      rollingShutterLayout
+        ? rollingShutterLayout.colIndices.map((colIdx) => `${rollingShutterLayout.wall}_${colIdx}`)
+        : []
+    );
+
+    const bomGirtSpacing = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
+    const uniformBottomH = getUniformBottomWallHeight(
+      specs.eaveHeight,
+      endWallMaxHeight,
+      6.0,
+      bomGirtSpacing,
+      specs.frameType === 'Truss'
+    );
+
+    const endColCount = Math.max(1, Math.ceil(specs.width / wallEffWidth - 0.001));
+    (['Front', 'Back'] as const).forEach((wallName) => {
+      const sidePrefix = wallNameToKeyPrefix(wallName);
+      for (let i = 0; i < endColCount; i++) {
+        const colKey = `${wallName}_${i}`;
+        if (openingColsSet.has(colKey) || gateColsSet.has(colKey)) continue;
+        const x0 = -specs.width / 2 + i * wallEffWidth;
+        const x1 = Math.min(specs.width / 2, x0 + wallEffWidth);
+        const colH = Math.max(getEndColHeightAtX(x0), getEndColHeightAtX(x1));
+        const vertSegs = getWallColumnVerticalSegments(colH, uniformBottomH, 6.0, bomGirtSpacing);
+        vertSegs.forEach((seg, s) => {
+          const panelKey = `wall_${sidePrefix}_${i}_${s}`;
+          const colHex = getPanelColor(panelKey, specs.wallColor || '#0089b6', 'wall', specs, panelColors);
+          const isAlt = isWallColAlt(i, endColCount, s);
+          const segLen = seg.yMax - seg.yMin;
+          if (!seg.isTop) {
+            // Uniform bottom / standard full-course cladding sheet
+            addLengthToBuckets(bottomMap, segLen, isAlt, colHex);
+          } else {
+            // Varying top gable/sloped cladding sheet (includes 150mm overlap over bottom sheet)
+            addLengthToBuckets(endTopMap, segLen + wallOverlap, isAlt, colHex);
+          }
+        });
+      }
+    });
+
+    const sideColCount = Math.max(1, Math.ceil(specs.length / wallEffWidth - 0.001));
+    const rightSideH = specs.roofType === 'Single Slope'
+      ? specs.eaveHeight + specs.width * (specs.roofSlope / 100)
+      : specs.eaveHeight;
+    ([
+      { wallName: 'Left' as const, wallH: specs.eaveHeight },
+      { wallName: 'Right' as const, wallH: rightSideH },
+    ]).forEach(({ wallName, wallH }) => {
+      const sidePrefix = wallNameToKeyPrefix(wallName);
+      const vertSegs = getWallColumnVerticalSegments(wallH, uniformBottomH, 6.0, bomGirtSpacing);
+      for (let i = 0; i < sideColCount; i++) {
+        const colKey = `${wallName}_${i}`;
+        if (openingColsSet.has(colKey) || gateColsSet.has(colKey)) continue;
+        vertSegs.forEach((seg, s) => {
+          const panelKey = `wall_${sidePrefix}_${i}_${s}`;
+          const colHex = getPanelColor(panelKey, specs.wallColor || '#0089b6', 'wall', specs, panelColors);
+          const isAlt = isWallColAlt(i, sideColCount, s);
+          const segLen = seg.yMax - seg.yMin;
+          if (!seg.isTop) {
+            addLengthToBuckets(bottomMap, segLen, isAlt, colHex);
+          } else {
+            addLengthToBuckets(sideTopMap, segLen + wallOverlap, isAlt, colHex);
+          }
+        });
+      }
+    });
+
+    return {
+      itemizedBottomWallBuckets: sortBuckets(bottomMap),
+      itemizedSidewallBuckets: sortBuckets(sideTopMap),
+      itemizedEndwallBuckets: sortBuckets(endTopMap),
+    };
+  }, [specs, endWallMaxHeight, wallEffWidth, wallOverlap, wallOpenings, rollingShutterLayout, dimensionUnit, panelColors]);
+
+  // Exact per-color roof sheet counts synced live with specs & 3D panelColors overrides
+  const itemizedRoofColorData = useMemo(() => {
+    const stdColors: Record<string, number> = {};
+    const turboColors: Record<string, number> = {};
+    const steepColors: Record<string, number> = {};
+    const shallowColors: Record<string, number> = {};
+    const addCount = (map: Record<string, number>, rawColor: string, count = 1) => {
+      if (count <= 0) return;
+      const norm = normalizeHexColor(rawColor);
+      map[norm] = (map[norm] || 0) + count;
+    };
+
+    const baseRoofHex = specs.roofColor || '#0089b6';
+    const numCols = Math.max(1, Math.ceil(specs.length / roofEffWidth - 0.001));
+    const polySet = new Set(getPolycarbonateColIndices(numCols, specs.length, roofEffWidth));
+    const ventCols = specs.hasTurboVents !== false
+      ? getTurboVentColIndices(numCols, specs.length, roofEffWidth, specs.hasPolySheets !== false)
+      : [];
+    const ventColMap = new Map<number, number>();
+    ventCols.forEach((col, idx) => ventColMap.set(col, idx + 1));
+
+    const isVentOnSlope = (colIdx: number, prefix: string) => {
+      if (specs.hasTurboVents === false) return false;
+      const vIdx = ventColMap.get(colIdx);
+      if (!vIdx) return false;
+      if (specs.roofType === 'Single Slope') return prefix === 'single';
+      if (specs.roofType === 'Multi-Sloped Hut') return prefix === 'm1' || prefix === 'm4';
+      if (specs.roofType === 'Curved') return prefix === 'curved';
+      if (specs.width >= 7) return prefix === 'd1' || prefix === 'd2';
+      return vIdx % 2 === 1 ? prefix === 'd1' : prefix === 'd2';
+    };
+
+    if (specs.roofType === 'Multi-Sloped Hut') {
+      const hSteep = (specs.width / 4) * (specs.roofSlope * 1.5 / 100);
+      const hShallow = (specs.width / 4) * (specs.roofSlope * 0.5 / 100);
+      const rlSteep = Math.sqrt(Math.pow(specs.width / 4, 2) + Math.pow(hSteep, 2)) + modelEaveOverhang;
+      const rlShallow = Math.sqrt(Math.pow(specs.width / 4, 2) + Math.pow(hShallow, 2));
+      const segsSteep = Math.max(1, Math.ceil(rlSteep / 6));
+      const segsShallow = Math.max(1, Math.ceil(rlShallow / 6));
+
+      for (let i = 0; i < numCols; i++) {
+        const isSkyCol = specs.hasPolySheets !== false && polySet.has(i);
+        (['m1', 'm4'] as const).forEach((pfx) => {
+          const isVent = isVentOnSlope(i, pfx);
+          for (let j = 0; j < segsSteep; j++) {
+            const isSky = isSkyCol && (segsSteep >= 3 ? j === Math.floor(segsSteep / 2) : true);
+            if (isSky) continue;
+            const c = getPanelColor(`${pfx}_sheet_${i}_seg_${j}_0`, baseRoofHex, 'roof', specs, panelColors);
+            if (isVent && j === 0) addCount(turboColors, c, 2);
+            else addCount(steepColors, c, 1);
+          }
+        });
+        (['m2', 'm3'] as const).forEach((pfx) => {
+          for (let j = 0; j < segsShallow; j++) {
+            const isSky = isSkyCol && (segsShallow >= 3 ? j === Math.floor(segsShallow / 2) : true);
+            if (isSky) continue;
+            const c = getPanelColor(`${pfx}_sheet_${i}_seg_${j}_0`, baseRoofHex, 'roof', specs, panelColors);
+            addCount(shallowColors, c, 1);
+          }
+        });
+      }
+    } else if (specs.roofType === 'Curved') {
+      const segs = Math.max(1, roofSegments);
+      for (let i = 0; i < numCols; i++) {
+        const isSkyCol = specs.hasPolySheets !== false && polySet.has(i);
+        if (isSkyCol) continue;
+        const isVent = isVentOnSlope(i, 'curved');
+        for (let j = 0; j < segs; j++) {
+          const c = getPanelColor(`curved_sheet_${i}_seg_${j}`, baseRoofHex, 'roof', specs, panelColors);
+          if (isVent && j === 0) addCount(turboColors, c, 2);
+          else addCount(stdColors, c, 1);
+        }
+      }
+    } else {
+      const prefixes = specs.roofType === 'Single Slope' ? ['single'] : ['d1', 'd2'];
+      const segs = Math.max(1, roofSegments);
+      for (let i = 0; i < numCols; i++) {
+        const isSkyCol = specs.hasPolySheets !== false && polySet.has(i);
+        prefixes.forEach((pfx) => {
+          const isVent = isVentOnSlope(i, pfx);
+          for (let j = 0; j < segs; j++) {
+            const isSky = isSkyCol && (segs >= 3 ? j === Math.floor(segs / 2) : true);
+            if (isSky) continue;
+            const c = getPanelColor(`${pfx}_sheet_${i}_seg_${j}_0`, baseRoofHex, 'roof', specs, panelColors);
+            if (isVent && j === 0) addCount(turboColors, c, 2);
+            else addCount(stdColors, c, 1);
+          }
+        });
+      }
+    }
+
+    return { stdColors, turboColors, steepColors, shallowColors };
+  }, [specs, panelColors, roofEffWidth, roofSegments, modelEaveOverhang]);
+
+  // Exact geometry-synced sheet & accessory breakdown when an Irregular Boundary shed is active,
+  // mirroring IrregularShed3D roof strips, perimeter wall edges, openings, gate, and drainage runs 1:1.
+  const irregularBomData = useMemo(() => {
+    if (!hasIrregularBoundary || !specs.irregularBoundary) return null;
+    const boundary = specs.irregularBoundary;
+    const verts = boundary.vertices;
+    if (verts.length < 3) return null;
+
+    const h = specs.eaveHeight;
+    const girtSpacing = specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5;
+    const isTruss = specs.frameType === 'Truss';
+    const roofColorHex = specs.roofColor || '#0089b6';
+    const wallColorHex = specs.wallColor || '#0089b6';
+    const overhang = specs.hasGutters !== false ? 0.075 : 0.50;
+    const getIrregWallTopY = (x: number) => getShedRoofSurfaceY(specs, x).y - 0.008;
+
+    // 1. Build oriented perimeter edges and structural columns (1:1 with IrregularShed3D)
+    let signed2 = 0;
+    let zMinPoly = Infinity;
+    let zMaxPoly = -Infinity;
+    let maxIrregWallTop = getIrregWallTopY(-specs.width / 2);
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      signed2 += a.x * b.y - b.x * a.y;
+      zMinPoly = Math.min(zMinPoly, a.y);
+      zMaxPoly = Math.max(zMaxPoly, a.y);
+      maxIrregWallTop = Math.max(maxIrregWallTop, getIrregWallTopY(a.x));
+    }
+    maxIrregWallTop = Math.max(maxIrregWallTop, getIrregWallTopY(0));
+    const ccw = signed2 > 0;
+
+    type IrregEdgeBom = {
+      idx: number;
+      a: { x: number; y: number };
+      b: { x: number; y: number };
+      len: number;
+      hA: number;
+      hB: number;
+      nx: number;
+      nz: number;
+      sideCode: 'l' | 'r' | 'f' | 'b';
+      wallName: 'Left' | 'Right' | 'Front' | 'Back';
+      isDrainingEave: boolean;
+    };
+
+    const edges: IrregEdgeBom[] = [];
+    for (let i = 0; i < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      const dx = b.x - a.x;
+      const dz = b.y - a.y;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.05) continue;
+      const nx = (ccw ? dz : -dz) / len;
+      const nz = (ccw ? -dx : dx) / len;
+      const pStart = ccw ? b : a;
+      const pEnd = ccw ? a : b;
+      const hA = getIrregWallTopY(pStart.x);
+      const hB = getIrregWallTopY(pEnd.x);
+      let wallName: 'Left' | 'Right' | 'Front' | 'Back' = 'Front';
+      let sideCode: 'l' | 'r' | 'f' | 'b' = 'f';
+      if (Math.abs(nx) >= Math.abs(nz)) {
+        wallName = nx < 0 ? 'Left' : 'Right';
+        sideCode = nx < 0 ? 'l' : 'r';
+      } else {
+        wallName = nz < 0 ? 'Front' : 'Back';
+        sideCode = nz < 0 ? 'f' : 'b';
+      }
+      const isDrainingEave = len >= 1.2 && (nx < -0.65 || (specs.roofType !== 'Single Slope' && nx > 0.65));
+      edges.push({ idx: i, a: pStart, b: pEnd, len, hA, hB, nx, nz, sideCode, wallName, isDrainingEave });
+    }
+
+    const columns: { x: number; z: number }[] = [];
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      const prevE =
+        edges.find((cand) => Math.hypot(cand.b.x - e.a.x, cand.b.y - e.a.y) < 0.02) ||
+        edges[(i - 1 + edges.length) % edges.length];
+      let inX = -(e.nx + prevE.nx);
+      let inZ = -(e.nz + prevE.nz);
+      const inLen = Math.hypot(inX, inZ);
+      if (inLen > 0.05) {
+        inX /= inLen;
+        inZ /= inLen;
+      } else {
+        inX = -e.nx;
+        inZ = -e.nz;
+      }
+      columns.push({ x: e.a.x + inX * 0.16, z: e.a.y + inZ * 0.16 });
+      const bays = Math.max(1, Math.ceil(e.len / 6));
+      for (let k = 1; k < bays; k++) {
+        const t = k / bays;
+        columns.push({
+          x: e.a.x + (e.b.x - e.a.x) * t - e.nx * 0.15,
+          z: e.a.y + (e.b.y - e.a.y) * t - e.nz * 0.15,
+        });
+      }
+    }
+
+    // 2. Compute exact irregular roof sheet cut lengths (standard, turbo-vent base, & polycarbonate skylights)
+    const roofStdMap = new Map<string, SheetSizeBucket>();
+    const roofTurboMap = new Map<string, SheetSizeBucket>();
+    const polyMap = new Map<string, SheetSizeBucket>();
+    let totalRoofPcs = 0;
+    let totalRoofStdPcs = 0;
+    let totalRoofTurboPcs = 0;
+    let totalPolyPcs = 0;
+    let turboVentCount = 0;
+
+    const getDevelopedRoofSlopeLen = (x0: number, x1: number) => {
+      const aX = Math.min(x0, x1);
+      const bX = Math.max(x0, x1);
+      if (bX - aX < 0.02) return 0;
+      const steps = 16;
+      let acc = 0;
+      let prevX = aX;
+      let prevY = getShedRoofSurfaceY(specs, aX).y;
+      for (let k = 1; k <= steps; k++) {
+        const curX = aX + ((bX - aX) * k) / steps;
+        const curY = getShedRoofSurfaceY(specs, curX).y;
+        acc += Math.hypot(curX - prevX, curY - prevY);
+        prevX = curX;
+        prevY = curY;
+      }
+      return acc;
+    };
+
+    const getEndOverhangAtZ = (xVal: number, zSample: number, sideDir: -1 | 1): number => {
+      const checkX = xVal + sideDir * 0.18;
+      if (pointInPolygon2D(checkX, zSample, verts)) return 0;
+      for (const e of edges) {
+        const zLo = Math.min(e.a.y, e.b.y) - 0.05;
+        const zHi = Math.max(e.a.y, e.b.y) + 0.05;
+        if (zSample < zLo || zSample > zHi) continue;
+        const denom = e.b.y - e.a.y;
+        if (Math.abs(denom) < 0.01) continue;
+        const t = (zSample - e.a.y) / denom;
+        if (t < -0.02 || t > 1.02) continue;
+        const ex = e.a.x + t * (e.b.x - e.a.x);
+        if (Math.abs(ex - xVal) < 0.16) {
+          return e.isDrainingEave ? overhang : 0.04;
+        }
+      }
+      return overhang;
+    };
+
+    const totalZ = Math.max(0.5, zMaxPoly - zMinPoly);
+    const numRoofCols = Math.max(1, Math.ceil(totalZ / roofEffWidth - 0.001));
+    const polyColSet = new Set(getPolycarbonateColIndices(numRoofCols, totalZ, roofEffWidth));
+    const ventCols =
+      specs.hasTurboVents !== false
+        ? getTurboVentColIndices(numRoofCols, totalZ, roofEffWidth, specs.hasPolySheets !== false)
+        : [];
+    const ventColIndexMap = new Map<number, number>();
+    ventCols.forEach((c, idx) => ventColIndexMap.set(c, idx + 1));
+
+    const addRoofLength = (
+      map: Map<string, SheetSizeBucket>,
+      rawLen: number,
+      hex: string
+    ) => {
+      addLengthToBuckets(map, rawLen, false, hex);
+    };
+
+    if (specs.hasRoof !== false) {
+      for (let colIdx = 0; colIdx < numRoofCols; colIdx++) {
+        const cz0 = zMinPoly + colIdx * roofEffWidth;
+        const cz1 = Math.min(zMaxPoly, cz0 + roofEffWidth);
+        if (cz1 - cz0 < 0.02) continue;
+        const zMid = (cz0 + cz1) / 2;
+        const zSamples = [cz0 + 0.02, zMid, cz1 - 0.02];
+        const midIvs = getPolygonXIntervalsAtZ(verts, zMid);
+        const isSkylightCol = specs.hasPolySheets !== false && polyColSet.has(colIdx);
+        const ventOrder = ventColIndexMap.get(colIdx);
+
+        midIvs.forEach((mIv, ivIdx) => {
+          // Determine the widest required cut span across this full-width sheet column [cz0, cz1]
+          let minX = mIv[0];
+          let maxX = mIv[1];
+          for (const zs of zSamples) {
+            const ivs = getPolygonXIntervalsAtZ(verts, zs);
+            for (const c of ivs) {
+              const ov = Math.min(c[1], mIv[1]) - Math.max(c[0], mIv[0]);
+              if (ov > 0.05) {
+                minX = Math.min(minX, c[0]);
+                maxX = Math.max(maxX, c[1]);
+              }
+            }
+          }
+          const leftOv = getEndOverhangAtZ(minX, zMid, -1);
+          const rightOv = getEndOverhangAtZ(maxX, zMid, 1);
+
+          const slopeParts: { pKey: string; xStart: number; xEnd: number; sideTag: 'single' | 'd1' | 'd2' }[] = [];
+          if (specs.roofType === 'Single Slope') {
+            slopeParts.push({
+              pKey: `irreg_single_sheet_${colIdx}_seg_${ivIdx}`,
+              xStart: minX - leftOv,
+              xEnd: maxX + Math.min(0.05, rightOv),
+              sideTag: 'single',
+            });
+          } else {
+            if (minX < -0.05) {
+              slopeParts.push({
+                pKey: `irreg_d1_sheet_${colIdx}_seg_${ivIdx}`,
+                xStart: minX - leftOv,
+                xEnd: Math.min(0, maxX),
+                sideTag: 'd1',
+              });
+            }
+            if (maxX > 0.05) {
+              slopeParts.push({
+                pKey: `irreg_d2_sheet_${colIdx}_seg_${ivIdx}`,
+                xStart: Math.max(0, minX),
+                xEnd: maxX + rightOv,
+                sideTag: 'd2',
+              });
+            }
+          }
+
+          slopeParts.forEach((part) => {
+            const rawSlopeLen = getDevelopedRoofSlopeLen(part.xStart, part.xEnd);
+            if (rawSlopeLen < 0.15) return;
+            const segs = Math.max(1, Math.ceil(rawSlopeLen / 6.0));
+            const pcLen = segs > 1 ? (rawSlopeLen + (segs - 1) * roofOverlap) / segs : rawSlopeLen;
+            const colHex = getPanelColor(part.pKey, roofColorHex, 'roof', specs, panelColors);
+
+            // Check if a turbo vent is placed on this full-width slope segment (matching IrregularShed3D 1:1)
+            let hasVentHere = false;
+            if (ventOrder && !isSkylightCol && cz1 - cz0 >= roofEffWidth - 0.015) {
+              const targetVentX =
+                part.sideTag === 'single'
+                  ? (part.xStart + part.xEnd) / 2
+                  : part.sideTag === 'd1'
+                  ? Math.max(part.xStart + 0.55, Math.min(-0.65, (part.xStart + part.xEnd) * 0.45))
+                  : Math.min(part.xEnd - 0.55, Math.max(0.65, (part.xStart + part.xEnd) * 0.45));
+              const allowedBySpan =
+                part.sideTag === 'single' ||
+                specs.width >= 7 ||
+                (ventOrder % 2 === 1 ? part.sideTag === 'd1' : part.sideTag === 'd2');
+              if (
+                allowedBySpan &&
+                rawSlopeLen >= 1.65 &&
+                pointInPolygon2D(targetVentX, cz0 + 0.03, verts) &&
+                pointInPolygon2D(targetVentX, zMid, verts) &&
+                pointInPolygon2D(targetVentX, cz1 - 0.03, verts)
+              ) {
+                hasVentHere = true;
+                turboVentCount++;
+              }
+            }
+
+            if (isSkylightCol) {
+              const polySegs = segs >= 3 ? 1 : segs;
+              for (let s = 0; s < polySegs; s++) {
+                addRoofLength(polyMap, pcLen, '#e0f2fe');
+                totalPolyPcs++;
+              }
+              if (segs >= 3) {
+                for (let s = 0; s < segs - polySegs; s++) {
+                  addRoofLength(roofStdMap, pcLen, colHex);
+                  totalRoofStdPcs++;
+                  totalRoofPcs++;
+                }
+              }
+            } else {
+              for (let s = 0; s < segs; s++) {
+                if (hasVentHere && s === 0) {
+                  const ventLen =
+                    specs.turboVentSheetLengthMode === 'custom' && specs.turboVentSheetLengthFt
+                      ? specs.turboVentSheetLengthFt * 0.3048
+                      : Math.max(1.2, pcLen - lapDeductionMeters);
+                  addRoofLength(roofTurboMap, ventLen, colHex);
+                  addRoofLength(roofTurboMap, ventLen, colHex);
+                  totalRoofTurboPcs += 2;
+                  totalRoofPcs += 2;
+                } else {
+                  addRoofLength(roofStdMap, pcLen, colHex);
+                  totalRoofStdPcs++;
+                  totalRoofPcs++;
+                }
+              }
+            }
+          });
+        });
+      }
+    }
+
+    // 3. Compute exact irregular wall cladding, gate, louver, and window sheets
+    const uniformBotH = getUniformBottomWallHeight(h, maxIrregWallTop, 6.0, girtSpacing, isTruss);
+    const openingVert = getOpeningVerticalPlacement(h, girtSpacing);
+    const drainageRuns = getShedEaveDrainageRuns(specs);
+
+    // Rolling shutter edge assignment (1:1 with IrregularShed3D)
+    let gateEdge: {
+      edgeIdx: number;
+      edgeLen: number;
+      startCol: number;
+      endCol: number;
+      gateWidth: number;
+      gateHeight: number;
+    } | null = null;
+    if (specs.hasWalls !== false && specs.hasProfileGate !== false && edges.length > 0) {
+      const prefWall = specs.profileGatePosition || 'Front';
+      const targetN =
+        prefWall === 'Front' ? { x: 0, z: -1 }
+        : prefWall === 'Back' ? { x: 0, z: 1 }
+        : prefWall === 'Left' ? { x: -1, z: 0 }
+        : { x: 1, z: 0 };
+      let bestEdge = edges[0];
+      let bestScore = -Infinity;
+      for (const e of edges) {
+        if (e.len < 2.2) continue;
+        const score = (e.nx * targetN.x + e.nz * targetN.z) * 10 + Math.min(e.len, 12) * 0.25;
+        if (score > bestScore) {
+          bestScore = score;
+          bestEdge = e;
+        }
+      }
+      if (bestEdge && bestEdge.len >= 2.0) {
+        const numCols = Math.max(1, Math.ceil(bestEdge.len / wallEffWidth - 0.001));
+        const targetW = Math.min(4.0, bestEdge.len * 0.55);
+        const maxInterior = numCols >= 3 ? numCols - 2 : numCols;
+        const colsCount = Math.max(1, Math.min(maxInterior, Math.round(targetW / wallEffWidth)));
+        const startCol = Math.floor((numCols - colsCount) / 2);
+        const endCol = startCol + colsCount - 1;
+        const gateStart = startCol * wallEffWidth;
+        const gateEnd = Math.min(bestEdge.len, (endCol + 1) * wallEffWidth);
+        const gateWidth = Math.max(0.8, gateEnd - gateStart);
+        const gateHeight = Math.min(3.5, Math.max(2.2, Math.min(bestEdge.hA, bestEdge.hB) - 1.1));
+        gateEdge = { edgeIdx: bestEdge.idx, edgeLen: bestEdge.len, startCol, endCol, gateWidth, gateHeight };
+      }
+    }
+
+    const bottomWallMap = new Map<string, SheetSizeBucket>();
+    const sideTopWallMap = new Map<string, SheetSizeBucket>();
+    const endTopWallMap = new Map<string, SheetSizeBucket>();
+    const gateTopMap = new Map<string, SheetSizeBucket>();
+    const louverBotMap = new Map<string, SheetSizeBucket>();
+    const louverTopMap = new Map<string, SheetSizeBucket>();
+    const winBotMap = new Map<string, SheetSizeBucket>();
+    const winTopMap = new Map<string, SheetSizeBucket>();
+
+    let irregLouverCount = 0;
+    let irregWindowCount = 0;
+    let irregGatePcs = 0;
+    let irregLouverBotPcs = 0;
+    let irregLouverTopPcs = 0;
+    let irregWinBotPcs = 0;
+    let irregWinTopPcs = 0;
+    let totalBaseWallPcs = 0;
+
+    const winYMin = openingVert.wy - openingVert.wh / 2;
+    const winYMax = openingVert.wy + openingVert.wh / 2;
+    const louverYMin = openingVert.ly - openingVert.louverH / 2;
+    const louverYMax = openingVert.ly + openingVert.louverH / 2;
+
+    if (specs.hasWalls !== false) {
+      edges.forEach((edge) => {
+        const numCols = Math.max(1, Math.ceil(edge.len / wallEffWidth - 0.001));
+        const isGateEdge = gateEdge?.edgeIdx === edge.idx;
+        const getEdgeTopY = (sLocal: number) => {
+          const t = Math.max(0, Math.min(1, sLocal / Math.max(0.01, edge.len)));
+          return getIrregWallTopY(edge.a.x + (edge.b.x - edge.a.x) * t);
+        };
+
+        // Replicate IrregularShed3D bay-centered openings placement (pillar-clear & downpipe-clear)
+        const openingsByCol = new Map<number, { type: 'window' | 'louver'; yMin: number; yMax: number }>();
+        if (edge.len >= wallEffWidth * 3.0 && (specs.hasWindows !== false || specs.hasLouvers !== false)) {
+          const edgeRun =
+            specs.hasDownPipes !== false && specs.hasRoof !== false
+              ? drainageRuns.find((r) => r.id === `irreg_eave_${edge.idx}`)
+              : undefined;
+          const edgePipeSs = edgeRun ? edgeRun.outlets.map((o) => o.t * edge.len) : [];
+
+          const txE = (edge.b.x - edge.a.x) / Math.max(0.001, edge.len);
+          const tzE = (edge.b.y - edge.a.y) / Math.max(0.001, edge.len);
+          const baysForEdge = Math.max(1, Math.ceil(edge.len / 6));
+          const edgePillarSs: number[] = [0, edge.len];
+          for (let k = 1; k < baysForEdge; k++) edgePillarSs.push((k / baysForEdge) * edge.len);
+          columns.forEach((col) => {
+            const relX = col.x - edge.a.x;
+            const relZ = col.z - edge.a.y;
+            const projS = relX * txE + relZ * tzE;
+            const perpDist = Math.abs(relX * edge.nx + relZ * edge.nz);
+            if (projS >= -0.35 && projS <= edge.len + 0.35 && perpDist <= 0.85) {
+              edgePillarSs.push(Math.max(0, Math.min(edge.len, projS)));
+            }
+          });
+          edgePillarSs.sort((a, b) => a - b);
+
+          const isColClearOfGate = (c: number) => {
+            if (c <= 0 || c >= numCols - 1) return false;
+            if (isGateEdge && gateEdge && c >= gateEdge.startCol - 1 && c <= gateEdge.endCol + 1) return false;
+            return true;
+          };
+          const isColClearOfPipes = (c: number, sidePad: number) => {
+            const sStart = c * wallEffWidth;
+            const colW = Math.min(wallEffWidth, edge.len - sStart);
+            return !edgePipeSs.some((sp) => sp >= sStart - sidePad && sp <= sStart + colW + sidePad);
+          };
+          const isColClearOfPillars = (c: number, sidePad: number) => {
+            const sStart = c * wallEffWidth;
+            const colW = Math.min(wallEffWidth, edge.len - sStart);
+            return !edgePillarSs.some((sp) => sp >= sStart - sidePad && sp <= sStart + colW + sidePad);
+          };
+
+          const isSideish = Math.abs(edge.nx) > 0.35;
+          const lPos = specs.louversPosition || 'Left & Right';
+          const allowLouver =
+            specs.hasLouvers !== false &&
+            ((lPos === 'Left & Right' && isSideish) ||
+              (lPos === 'Front & Back' && !isSideish) ||
+              lPos === 'All Sides' ||
+              (lPos === 'Left' && edge.wallName === 'Left') ||
+              (lPos === 'Right' && edge.wallName === 'Right'));
+          const wPos = specs.windowsPosition || 'Left & Right';
+          const allowWin =
+            specs.hasWindows !== false &&
+            ((wPos === 'Left & Right' && isSideish) ||
+              (wPos === 'Front & Back' && !isSideish) ||
+              wPos === 'All Sides' ||
+              (wPos === 'Left' && edge.wallName === 'Left') ||
+              (wPos === 'Right' && edge.wallName === 'Right'));
+
+          const usedCols = new Set<number>();
+          if (allowLouver) {
+            const step = Math.max(3, Math.round(5.2 / wallEffWidth));
+            for (let baseC = 1; baseC < numCols - 1; baseC += step) {
+              for (const c of [baseC, baseC + 1, baseC - 1, baseC + 2, baseC - 2]) {
+                if (!isColClearOfGate(c) || usedCols.has(c) || usedCols.has(c - 1) || usedCols.has(c + 1)) continue;
+                if (!isColClearOfPipes(c, 0.24) || !isColClearOfPillars(c, 0.24)) continue;
+                const sStart = c * wallEffWidth;
+                const colW = Math.min(wallEffWidth, edge.len - sStart);
+                const colTop = Math.min(getEdgeTopY(sStart), getEdgeTopY(sStart + colW));
+                if (colTop < louverYMax + 0.18) continue;
+                openingsByCol.set(c, { type: 'louver', yMin: louverYMin, yMax: louverYMax });
+                usedCols.add(c);
+                irregLouverCount++;
+                break;
+              }
+            }
+          }
+
+          if (allowWin) {
+            const mergedPillars: number[] = [];
+            for (const sp of edgePillarSs) {
+              if (mergedPillars.length === 0 || sp - mergedPillars[mergedPillars.length - 1] > 0.35) {
+                mergedPillars.push(sp);
+              }
+            }
+            for (let b = 0; b < mergedPillars.length - 1; b++) {
+              const bayStart = mergedPillars[b];
+              const bayEnd = mergedPillars[b + 1];
+              if (bayEnd - bayStart < wallEffWidth + 0.62) continue;
+              const bayMidS = (bayStart + bayEnd) / 2;
+              const midCol = Math.floor((bayMidS - wallEffWidth / 2) / wallEffWidth + 0.5);
+              for (const c of [midCol, midCol - 1, midCol + 1, midCol - 2, midCol + 2]) {
+                const sMid = (c + 0.5) * wallEffWidth;
+                if (sMid < bayStart + 0.35 || sMid > bayEnd - 0.35) continue;
+                if (!isColClearOfGate(c) || usedCols.has(c) || usedCols.has(c - 1) || usedCols.has(c + 1)) continue;
+                if (!isColClearOfPipes(c, WINDOW_CANOPY_SIDE_MARGIN + 0.24) || !isColClearOfPillars(c, 0.30)) continue;
+                const sStart = c * wallEffWidth;
+                const colW = Math.min(wallEffWidth, edge.len - sStart);
+                const colTop = Math.min(getEdgeTopY(sStart), getEdgeTopY(sStart + colW));
+                if (colTop < winYMax + 0.65) continue;
+                openingsByCol.set(c, { type: 'window', yMin: winYMin, yMax: winYMax });
+                usedCols.add(c);
+                irregWindowCount++;
+                break;
+              }
+            }
+          }
+        }
+
+        // Bucket every vertical wall cladding piece on this irregular edge
+        const isSideishEdge = Math.abs(edge.nx) > 0.35;
+        for (let colIdx = 0; colIdx < numCols; colIdx++) {
+          const sStart = colIdx * wallEffWidth;
+          const colW = Math.min(wallEffWidth, edge.len - sStart);
+          if (colW < 0.02) continue;
+          const colMaxH = Math.max(getEdgeTopY(sStart), getEdgeTopY(sStart + colW * 0.5), getEdgeTopY(sStart + colW));
+          const isGateCol = !!(isGateEdge && gateEdge && colIdx >= gateEdge.startCol && colIdx <= gateEdge.endCol);
+          const colOpening = openingsByCol.get(colIdx);
+
+          if (isGateCol && gateEdge) {
+            const topLen = Math.max(0.2, colMaxH - gateEdge.gateHeight);
+            const segs = Math.max(1, Math.ceil(topLen / 6));
+            const pcLen =
+              specs.gateSheetLengthMode === 'custom' && specs.gateSheetLengthFt
+                ? specs.gateSheetLengthFt * 0.3048
+                : segs > 1
+                ? (topLen + (segs - 1) * wallOverlap) / segs
+                : topLen;
+            for (let s = 0; s < segs; s++) {
+              const pKey = `irreg_e${edge.idx}_wall_${edge.sideCode}_${colIdx}_${s}`;
+              const colHex = getPanelColor(pKey, wallColorHex, 'wall', specs, panelColors);
+              addLengthToBuckets(gateTopMap, pcLen, false, colHex);
+              irregGatePcs++;
+            }
+          } else if (colOpening) {
+            const botLen = Math.max(0, colOpening.yMin);
+            const topLen = Math.max(0, colMaxH - colOpening.yMax);
+            const isLouver = colOpening.type === 'louver';
+            if (botLen > 0.05) {
+              const segs = Math.ceil(botLen / 6);
+              const pcLen = segs > 1 ? (botLen + (segs - 1) * wallOverlap) / segs : botLen;
+              for (let s = 0; s < segs; s++) {
+                const pKey = `irreg_e${edge.idx}_wall_${edge.sideCode}_${colIdx}_${s}`;
+                const colHex = getPanelColor(pKey, wallColorHex, 'wall', specs, panelColors);
+                addLengthToBuckets(isLouver ? louverBotMap : winBotMap, pcLen, false, colHex);
+                if (isLouver) irregLouverBotPcs++;
+                else irregWinBotPcs++;
+              }
+            }
+            if (topLen > 0.05) {
+              const segs = Math.ceil(topLen / 6);
+              const pcLen = segs > 1 ? (topLen + (segs - 1) * wallOverlap) / segs : topLen;
+              for (let s = 0; s < segs; s++) {
+                const pKey = `irreg_e${edge.idx}_wall_${edge.sideCode}_${colIdx}_${s}`;
+                const colHex = getPanelColor(pKey, wallColorHex, 'wall', specs, panelColors);
+                addLengthToBuckets(isLouver ? louverTopMap : winTopMap, pcLen, false, colHex);
+                if (isLouver) irregLouverTopPcs++;
+                else irregWinTopPcs++;
+              }
+            }
+          } else {
+            const vertSegs = getWallColumnVerticalSegments(colMaxH, uniformBotH, 6.0, girtSpacing);
+            vertSegs.forEach((seg, s) => {
+              const pKey = `irreg_e${edge.idx}_wall_${edge.sideCode}_${colIdx}_${s}`;
+              const colHex = getPanelColor(pKey, wallColorHex, 'wall', specs, panelColors);
+              const segLen = seg.yMax - seg.yMin;
+              totalBaseWallPcs++;
+              if (!seg.isTop) {
+                addLengthToBuckets(bottomWallMap, segLen, false, colHex);
+              } else {
+                addLengthToBuckets(isSideishEdge ? sideTopWallMap : endTopWallMap, segLen + wallOverlap, false, colHex);
+              }
+            });
+          }
+        }
+      });
+    }
+
+    // 4. Irregular perimeter accessories & drainage runs
+    const gutterRuns = drainageRuns.map((r) => ({ len: r.len, runs: 1 }));
+    const totalDownpipeCount = drainageRuns.reduce((sum, r) => sum + r.outlets.length, 0);
+    const gableRuns = edges
+      .filter((e) => !e.isDrainingEave)
+      .map((e) => ({ len: Math.hypot(e.len, e.hB - e.hA), runs: 1 }));
+    const cornerRuns = edges.map((e) => ({ len: e.hA, runs: 1 }));
+    const bottomTrimRuns = edges.map((e) => ({
+      len: gateEdge && gateEdge.edgeIdx === e.idx ? Math.max(0, e.len - gateEdge.gateWidth) : e.len,
+      runs: 1,
+    }));
+
+    return {
+      label: boundary.label,
+      perimeterM: boundary.perimeterM > 0 ? boundary.perimeterM : edges.reduce((s, e) => s + e.len, 0),
+      ridgeSpanM: Math.max(0.5, zMaxPoly - zMinPoly),
+      roofStdBuckets: sortBuckets(roofStdMap),
+      roofTurboBuckets: sortBuckets(roofTurboMap),
+      polyBuckets: sortBuckets(polyMap),
+      totalRoofPcs,
+      totalRoofStdPcs,
+      totalRoofTurboPcs,
+      totalPolyPcs,
+      turboVentCount,
+      bottomWallBuckets: sortBuckets(bottomWallMap),
+      sideTopWallBuckets: sortBuckets(sideTopWallMap),
+      endTopWallBuckets: sortBuckets(endTopWallMap),
+      gateTopBuckets: sortBuckets(gateTopMap),
+      louverBotBuckets: sortBuckets(louverBotMap),
+      louverTopBuckets: sortBuckets(louverTopMap),
+      winBotBuckets: sortBuckets(winBotMap),
+      winTopBuckets: sortBuckets(winTopMap),
+      louverCount: irregLouverCount,
+      windowCount: irregWindowCount,
+      gatePcs: irregGatePcs,
+      louverBotPcs: irregLouverBotPcs,
+      louverTopPcs: irregLouverTopPcs,
+      winBotPcs: irregWinBotPcs,
+      winTopPcs: irregWinTopPcs,
+      totalBaseWallPcs,
+      gateEdge,
+      gutterRuns,
+      totalDownpipeCount,
+      gableRuns,
+      cornerRuns,
+      bottomTrimRuns,
+    };
+  }, [hasIrregularBoundary, specs, panelColors, roofEffWidth, wallEffWidth, roofOverlap, wallOverlap, lapDeductionMeters, dimensionUnit]);
+
+  const buildOverviewSpecs = useCallback((): SelectedProductInfo => {
+    const fmtD = (m: number) =>
+      dimensionUnit === 'ft'
+        ? `${(m * 3.28084).toFixed(1)} ft (${m.toFixed(2)} m)`
+        : `${m.toFixed(2)} m (${(m * 3.28084).toFixed(1)} ft)`;
+    const areaSqm = specs.width * specs.length;
+    const areaDisplay =
+      dimensionUnit === 'ft'
+        ? `${(areaSqm * 10.7639).toFixed(0)} sq.ft (${areaSqm.toFixed(0)} m²)`
+        : `${areaSqm.toFixed(0)} m² (${(areaSqm * 10.7639).toFixed(0)} sq.ft)`;
+    const overrideCount = Object.keys(panelColors).length;
+    return {
+      id: 'building_overview',
+      title: projectName || 'Pre-Engineered Steel Building',
+      category: 'Overview',
+      subtitle: `${specs.frameType} Frame • ${specs.roofType} Roof`,
+      specsList: [
+        { label: 'Dimensions (W × L × H)', value: `${fmtD(specs.width)} × ${fmtD(specs.length)} × ${fmtD(specs.eaveHeight)}` },
+        { label: 'Footprint Area', value: areaDisplay },
+        { label: 'Roof Profile & Pitch', value: `${specs.roofProfile || '7v Profile'} @ ${specs.roofSlope}% Slope` },
+        { label: 'Wall Profile', value: specs.wallProfile || '7v Profile' },
+        { label: 'Roof Exterior Color', value: getColorDisplayName(specs.roofColor, '#0089b6') },
+        { label: 'Wall Exterior Color', value: getColorDisplayName(specs.wallColor, '#0089b6') },
+        { label: 'Interior Sheet Face', value: 'RAL 7035 Light Grey Backer Coat' },
+        { label: 'Insulation', value: specs.hasInsulation !== false ? 'Silver Air Bubble Foil' : 'None' },
+        ...(overrideCount > 0 ? [{ label: 'Custom Sheet Overrides', value: `${overrideCount} individual sheet(s) synced to BOM` }] : []),
+      ],
+    };
+  }, [specs, dimensionUnit, projectName, panelColors]);
+
   const sideOpeningCols = wallOpenings.filter((o) => o.wall === 'Left' || o.wall === 'Right');
   const endOpeningCols = wallOpenings.filter((o) => o.wall === 'Front' || o.wall === 'Back');
-  const sideOpeningReplacedSheets = sideOpeningCols.length * sideWallSegments;
-  const endOpeningReplacedSheets = endOpeningCols.length * endWallSegments;
+  const sideOpeningReplacedSheets = sideOpeningCols.length * sideWallSegments + gateCladdingStats.replacedSideSheets;
+  const endOpeningReplacedSheets = endOpeningCols.length * endWallSegments + gateCladdingStats.replacedEndSheets;
   const sideOpeningReplacedAlt = sideOpeningCols.reduce((acc, o) => {
     let c = 0;
     for (let s = 0; s < sideWallSegments; s++) if (isWallColAlt(o.colIdx, wallSheetsLength, s)) c++;
     return acc + c;
-  }, 0);
+  }, 0) + gateCladdingStats.replacedSideAlt;
   const endOpeningReplacedAlt = endOpeningCols.reduce((acc, o) => {
     let c = 0;
     for (let s = 0; s < endWallSegments; s++) if (isWallColAlt(o.colIdx, wallSheetsWidth, s)) c++;
     return acc + c;
-  }, 0);
+  }, 0) + gateCladdingStats.replacedEndAlt;
 
   let numAltSideWallSheets = 0;
   let numAltEndWallSheets = 0;
@@ -9645,69 +19219,142 @@ export default function App() {
   const costPerWallSheet = wallAreaPerSheet * wallUnitCost;
   const laborPerWallSheet = wallAreaPerSheet * wallLaborCost;
 
-  const roofColorName = STANDARD_COLORS.find(c => c.hex === specs.roofColor)?.name || 'Custom';
-  const altRoofColorName = STANDARD_COLORS.find(c => c.hex === specs.alternateRoofColor)?.name || 'Custom';
+  const roofColorName = getColorDisplayName(specs.roofColor, '#0089b6');
+  const altRoofColorName = getColorDisplayName(specs.alternateRoofColor, '#d3d3d3');
 
   const stdLenStr = dimensionUnit === 'ft' ? `${(actualRoofSheetLength * 3.28084).toFixed(1)} ft` : `${actualRoofSheetLength.toFixed(1)} m`;
   const turboLenStr = dimensionUnit === 'ft' ? `${turboVentSheetLenFt.toFixed(1)} ft` : `${turboVentSheetLenMeters.toFixed(2)} m`;
-  const roofLengthSpecVal = specs.hasTurboVents !== false && totalTurboVentSheets > 0
+  const fmtBucketList = (buckets: SheetSizeBucket[]) =>
+    buckets.map((b) => `${b.label} × ${b.pcs} pcs`).join(', ');
+
+  const effNumRoofSheets = irregularBomData ? irregularBomData.totalRoofPcs : numRoofSheets;
+  const effNumPolySheets = irregularBomData ? irregularBomData.totalPolyPcs : numPolySheets;
+  const effTurboVentCount = irregularBomData ? irregularBomData.turboVentCount : actualTurboVentCount;
+  const effLouverCount = irregularBomData ? irregularBomData.louverCount : louverCount;
+  const effWindowCount = irregularBomData ? irregularBomData.windowCount : windowCount;
+
+  const roofLengthSpecVal = irregularBomData
+    ? [
+        irregularBomData.roofStdBuckets.length > 0
+          ? `Adjusted Roof Panels (${irregularBomData.label}): ${fmtBucketList(irregularBomData.roofStdBuckets)}`
+          : '',
+        irregularBomData.roofTurboBuckets.length > 0
+          ? `Turbo Vent Base Panels: ${fmtBucketList(irregularBomData.roofTurboBuckets)}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' | ') || `Cut to ${stdLenStr}`
+    : specs.hasTurboVents !== false && totalTurboVentSheets > 0
     ? `Standard Roof Panels (${totalStandardRoofSheets} pcs): Cut to ${stdLenStr} | Turbo Vent Base Panels (${totalTurboVentSheets} pcs): Cut to ${turboLenStr}`
     : (roofSegments > 1 ? `Cut to ${stdLenStr} (${roofSegments} joined segments with ${dimensionUnit === 'ft' ? (roofOverlap * 3.28084).toFixed(1) + ' ft' : Math.round(roofOverlap * 1000) + ' mm'} end lap)` : `Cut to ${stdLenStr}`);
 
+  const roofOverrideColors = Array.from(
+    new Set(
+      Object.entries(panelColors)
+        .filter(([k]) => !k.startsWith('wall_') && !k.includes('_wall_'))
+        .map(([, v]) => getColorDisplayName(v))
+    )
+  );
+  const roofColorSummaryVal = [
+    specs.alternateRoofColors ? `${roofColorName} (Primary), ${altRoofColorName} (Alternate)` : `${roofColorName} (Exterior)`,
+    roofOverrideColors.length > 0 ? `Custom Sheets: ${roofOverrideColors.join(', ')}` : '',
+    'Interior Face: RAL 7035 (Light Grey)',
+  ].filter(Boolean).join(' | ');
+
   const roofDetailedSpecs = [
     { label: 'Profile', value: specs.roofType === 'Curved' ? 'Curved & Crimped' : (specs.roofProfile === '7v Profile' ? '7v Profile (Trapezoidal)' : (specs.roofProfile === '6v Profile' ? '6v Profile (Trapezoidal)' : 'Trapezoidal Profile Sheet')), category: 'Specifications' },
-    { label: 'Quantity', value: specs.alternateRoofColors ? `${numRoofSheets} individual sheets total (${numMainRoofSheets} Primary, ${numAltRoofSheets} Alternate)` : `${numRoofSheets} individual sheets required (Total area ~${dimensionUnit === 'ft' ? (parseFloat(roofArea) * 10.7639).toFixed(0) : roofArea} ${dimensionUnit === 'ft' ? 'sq.ft' : 'm²'})`, category: 'Specifications' },
+    { label: 'Quantity', value: irregularBomData ? `${effNumRoofSheets} adjusted sheets (${irregularBomData.label}, ~${dimensionUnit === 'ft' ? (parseFloat(roofArea) * 10.7639).toFixed(0) : roofArea} ${dimensionUnit === 'ft' ? 'sq.ft' : 'm²'})` : (specs.alternateRoofColors ? `${numRoofSheets} individual sheets total (${numMainRoofSheets} Primary, ${numAltRoofSheets} Alternate)` : `${numRoofSheets} individual sheets required (Total area ~${dimensionUnit === 'ft' ? (parseFloat(roofArea) * 10.7639).toFixed(0) : roofArea} ${dimensionUnit === 'ft' ? 'sq.ft' : 'm²'})`), category: 'Specifications' },
     { label: 'Length', value: roofLengthSpecVal, category: 'Specifications' },
     { label: 'Width', value: specs.roofProfile === '7v Profile' ? 'Covered width: 1188mm / Total width: 1253mm / Required coil width: 1450mm' : (specs.roofProfile === '6v Profile' ? 'Covered width: 990mm / Total width: 1055mm / Required coil width: 1250mm' : '1060 mm (Effective Cover Width 1000 mm)'), category: 'Specifications' },
     { label: 'Thickness', value: specs.highWindVelocity || specs.snowLoad ? '0.60 mm / 0.65 mm (Reinforced thick gauge)' : '0.47 mm / 0.50 mm (Bare Galvalume or Color Coated)', category: 'Specifications' },
-    { label: 'Color', value: specs.alternateRoofColors ? `${roofColorName} (Primary), ${altRoofColorName} (Alternate)` : `${roofColorName} / Color Coated Galvalume`, category: 'Specifications' },
+    { label: 'Color', value: roofColorSummaryVal, category: 'Specifications' },
     { label: 'Installation Steps', value: 'Eave alignment → Lifting sheets to roof → Fixing with 12-14 x 55mm self-drilling screws → Applying butyl tape at overlaps → Plain ridge & flashing installation', category: 'Installation Procedures' },
     { label: 'Full Address with pincode', value: specs.deliveryAddress || 'Not specified', category: 'Logistics' },
-    { label: 'Price (Material)', value: `₹${Math.round(roofUnitCost * roofAreaNum).toLocaleString('en-IN')} (₹${roofUnitCost}/{dimensionUnit === 'ft' ? ' sq.ft' : ' m²'})`, category: 'Financials' },
+    { label: 'Price (Material)', value: `₹${Math.round(roofUnitCost * roofAreaNum).toLocaleString('en-IN')} (₹${roofUnitCost}/${dimensionUnit === 'ft' ? ' sq.ft' : ' m²'})`, category: 'Financials' },
     { label: 'Labor Cost', value: `₹${Math.round(roofLaborCost * roofAreaNum).toLocaleString('en-IN')} (Installation)`, category: 'Financials' },
     { label: 'Total Est. Cost', value: `₹${Math.round((roofUnitCost + roofLaborCost) * roofAreaNum).toLocaleString('en-IN')} (Installed)`, category: 'Financials' },
   ];
 
-  const wallColorName = STANDARD_COLORS.find(c => c.hex === specs.wallColor)?.name || 'Custom';
-  const altWallColorName = STANDARD_COLORS.find(c => c.hex === specs.alternateWallColor)?.name || 'Custom';
+  const wallColorName = getColorDisplayName(specs.wallColor, '#0089b6');
+  const altWallColorName = getColorDisplayName(specs.alternateWallColor, '#d3d3d3');
+  const wallOverrideColors = Array.from(
+    new Set(
+      Object.entries(panelColors)
+        .filter(([k]) => k.startsWith('wall_') || k.includes('_wall_'))
+        .map(([, v]) => getColorDisplayName(v))
+    )
+  );
+  const wallColorSummaryVal = [
+    specs.alternateWallColors ? `${wallColorName} (Primary), ${altWallColorName} (Alternate)` : `${wallColorName} (Exterior)`,
+    wallOverrideColors.length > 0 ? `Custom Sheets: ${wallOverrideColors.join(', ')}` : '',
+    'Interior Face: RAL 7035 (Light Grey)',
+  ].filter(Boolean).join(' | ');
 
   const fmtWallLen = (meters: number) => dimensionUnit === 'ft' ? `${(meters * 3.28084).toFixed(1)} ft` : `${meters.toFixed(2)} m`;
+  const activeBottomWallBuckets = irregularBomData ? irregularBomData.bottomWallBuckets : itemizedBottomWallBuckets;
+  const activeSidewallBuckets = irregularBomData ? irregularBomData.sideTopWallBuckets : itemizedSidewallBuckets;
+  const activeEndwallBuckets = irregularBomData ? irregularBomData.endTopWallBuckets : itemizedEndwallBuckets;
+  const activeGateBuckets = irregularBomData ? irregularBomData.gateTopBuckets : gateCladdingStats.sizeBuckets;
+  const activeLouverBotBuckets = irregularBomData ? irregularBomData.louverBotBuckets : louverCladdingStats.bottomBuckets;
+  const activeLouverTopBuckets = irregularBomData ? irregularBomData.louverTopBuckets : louverCladdingStats.topBuckets;
+  const activeWinBotBuckets = irregularBomData ? irregularBomData.winBotBuckets : windowCladdingStats.bottomBuckets;
+  const activeWinTopBuckets = irregularBomData ? irregularBomData.winTopBuckets : windowCladdingStats.topBuckets;
+
   const openingLenDetails: string[] = [];
-  if (louverCount > 0) {
-    const parts: string[] = [];
-    if (louverCladdingStats.bottomPcs > 0) parts.push(`Bottom ${fmtWallLen(louverCladdingStats.avgBottomLen)} × ${louverCladdingStats.bottomPcs} pcs`);
-    if (louverCladdingStats.topPcs > 0) parts.push(`Top ${fmtWallLen(louverCladdingStats.avgTopLen)} × ${louverCladdingStats.topPcs} pcs`);
-    if (parts.length > 0) openingLenDetails.push(`Louver Cladding: ${parts.join(', ')}`);
+  if (activeGateBuckets.length > 0) {
+    openingLenDetails.push(`Rolling Shutter Top Cladding: ${fmtBucketList(activeGateBuckets)}`);
   }
-  if (windowCount > 0) {
+  if (effLouverCount > 0) {
     const parts: string[] = [];
-    if (windowCladdingStats.bottomPcs > 0) parts.push(`Bottom ${fmtWallLen(windowCladdingStats.avgBottomLen)} × ${windowCladdingStats.bottomPcs} pcs`);
-    if (windowCladdingStats.topPcs > 0) parts.push(`Top ${fmtWallLen(windowCladdingStats.avgTopLen)} × ${windowCladdingStats.topPcs} pcs`);
-    if (parts.length > 0) openingLenDetails.push(`Window Cladding: ${parts.join(', ')}`);
+    if (activeLouverBotBuckets.length > 0) parts.push(`Bottom ${fmtBucketList(activeLouverBotBuckets)}`);
+    if (activeLouverTopBuckets.length > 0) parts.push(`Top ${fmtBucketList(activeLouverTopBuckets)}`);
+    if (parts.length > 0) openingLenDetails.push(`Louver Cladding: ${parts.join(' / ')}`);
+  }
+  if (effWindowCount > 0) {
+    const parts: string[] = [];
+    if (activeWinBotBuckets.length > 0) parts.push(`Bottom ${fmtBucketList(activeWinBotBuckets)}`);
+    if (activeWinTopBuckets.length > 0) parts.push(`Top ${fmtBucketList(activeWinTopBuckets)}`);
+    if (parts.length > 0) openingLenDetails.push(`Window Cladding: ${parts.join(' / ')}`);
   }
 
   const baseWallLengthVal = specs.wallSheetLengthMode === 'standard' && specs.wallStockLengthFt
     ? `Stock Commercial Length: ${specs.wallStockLengthFt} ft (${(specs.wallStockLengthFt * 0.3048).toFixed(2)}m)`
     : specs.wallSheetLengthMode === 'custom' && specs.wallCustomLengthFt
     ? `Custom Specified Cut Length: ${specs.wallCustomLengthFt} ft (${(specs.wallCustomLengthFt * 0.3048).toFixed(2)}m)`
-    : `Sidewalls: ${dimensionUnit === 'ft' ? (effectiveSideSheetLen * 3.28084).toFixed(1) + ' ft' : effectiveSideSheetLen.toFixed(1) + ' m'} | Endwalls/Gables: ${dimensionUnit === 'ft' ? (effectiveEndSheetLen * 3.28084).toFixed(1) + ' ft' : effectiveEndSheetLen.toFixed(1) + ' m'}`;
+    : [
+        activeBottomWallBuckets.length > 0 ? `Uniform Bottom Cladding: ${fmtBucketList(activeBottomWallBuckets)}` : '',
+        activeSidewallBuckets.length > 0 ? `Sidewall Top Cladding: ${fmtBucketList(activeSidewallBuckets)}` : '',
+        activeEndwallBuckets.length > 0 ? `Endwall / Gable Top Cladding: ${fmtBucketList(activeEndwallBuckets)}` : '',
+      ].filter(Boolean).join(' | ');
 
   const wallLengthFormattedVal = openingLenDetails.length > 0
     ? `${baseWallLengthVal} | ${openingLenDetails.join(' | ')}`
     : baseWallLengthVal;
 
-  const totalWallCutPcs = standardTotalWallSheets + louverCladdingStats.bottomPcs + louverCladdingStats.topPcs + windowCladdingStats.bottomPcs + windowCladdingStats.topPcs;
+  const totalItemizedBaseWallPcs = (specs.wallSheetLengthMode === 'standard' || specs.wallSheetLengthMode === 'custom')
+    ? (irregularBomData ? irregularBomData.totalBaseWallPcs : standardTotalWallSheets)
+    : activeBottomWallBuckets.reduce((s, b) => s + b.pcs, 0) +
+      activeSidewallBuckets.reduce((s, b) => s + b.pcs, 0) +
+      activeEndwallBuckets.reduce((s, b) => s + b.pcs, 0);
+  const totalWallCutPcs = irregularBomData
+    ? totalItemizedBaseWallPcs +
+      irregularBomData.gatePcs +
+      irregularBomData.louverBotPcs +
+      irregularBomData.louverTopPcs +
+      irregularBomData.winBotPcs +
+      irregularBomData.winTopPcs
+    : totalItemizedBaseWallPcs + gateCladdingStats.pcs + louverCladdingStats.bottomPcs + louverCladdingStats.topPcs + windowCladdingStats.bottomPcs + windowCladdingStats.topPcs;
 
   const wallDetailedSpecs = [
     { label: 'Profile', value: specs.wallProfile === '7v Profile' ? '7v Profile (Trapezoidal)' : (specs.wallProfile === '6v Profile' ? '6v Profile (Trapezoidal)' : 'Trapezoidal Profile Sheet'), category: 'Specifications' },
-    { label: 'Quantity', value: specs.alternateWallColors ? `${totalWallCutPcs} individual sheets total (${numMainWallSheets} Primary base, ${numAltWallSheets} Alternate base)` : `${totalWallCutPcs} individual sheets required (Total area ~${dimensionUnit === 'ft' ? (parseFloat(wallArea) * 10.7639).toFixed(0) : wallArea} ${dimensionUnit === 'ft' ? 'sq.ft' : 'm²'})`, category: 'Specifications' },
+    { label: 'Quantity', value: irregularBomData ? `${totalWallCutPcs} adjusted sheets (${irregularBomData.label}, ~${dimensionUnit === 'ft' ? (parseFloat(wallArea) * 10.7639).toFixed(0) : wallArea} ${dimensionUnit === 'ft' ? 'sq.ft' : 'm²'})` : (specs.alternateWallColors ? `${totalWallCutPcs} individual sheets total (${numMainWallSheets} Primary base, ${numAltWallSheets} Alternate base)` : `${totalWallCutPcs} individual sheets required (Total area ~${dimensionUnit === 'ft' ? (parseFloat(wallArea) * 10.7639).toFixed(0) : wallArea} ${dimensionUnit === 'ft' ? 'sq.ft' : 'm²'})`), category: 'Specifications' },
     { label: 'Sheet Dimensions & Lengths', value: wallLengthFormattedVal, category: 'Specifications' },
     { label: 'Width', value: specs.wallProfile === '7v Profile' ? 'Covered width: 1188mm / Total width: 1253mm / Required coil width: 1450mm' : (specs.wallProfile === '6v Profile' ? 'Covered width: 990mm / Total width: 1055mm / Required coil width: 1250mm' : '1060 mm (Effective Cover Width 1000 mm)'), category: 'Specifications' },
     { label: 'Thickness', value: specs.highWindVelocity || specs.snowLoad ? '0.60 mm / 0.65 mm (Reinforced thick gauge)' : '0.47 mm / 0.50 mm (Color Coated Galvalume)', category: 'Specifications' },
-    { label: 'Color', value: specs.alternateWallColors ? `${wallColorName} (Primary), ${altWallColorName} (Alternate)` : `${wallColorName} / Color Coated Galvalume`, category: 'Specifications' },
+    { label: 'Color', value: wallColorSummaryVal, category: 'Specifications' },
     { label: 'Installation Steps', value: 'Setting base drip angle → Plumb alignment of first sheet → Fixing with 12-14 x 25mm self-drilling screws secured from the exterior side to girts (positioned at center of pitch, not on V-groove) → Successive overlapping → Corner & opening flashings', category: 'Installation Procedures' },
     { label: 'Full Address with pincode', value: specs.deliveryAddress || 'Not specified', category: 'Logistics' },
-    { label: 'Price (Material)', value: `₹${Math.round(wallUnitCost * wallAreaNum).toLocaleString('en-IN')} (₹${wallUnitCost}/{dimensionUnit === 'ft' ? ' sq.ft' : ' m²'})`, category: 'Financials' },
+    { label: 'Price (Material)', value: `₹${Math.round(wallUnitCost * wallAreaNum).toLocaleString('en-IN')} (₹${wallUnitCost}/${dimensionUnit === 'ft' ? ' sq.ft' : ' m²'})`, category: 'Financials' },
     { label: 'Labor Cost', value: `₹${Math.round(wallLaborCost * wallAreaNum).toLocaleString('en-IN')} (Installation)`, category: 'Financials' },
     { label: 'Total Est. Cost', value: `₹${Math.round((wallUnitCost + wallLaborCost) * wallAreaNum).toLocaleString('en-IN')} (Installed)`, category: 'Financials' },
   ];
@@ -9803,7 +19450,7 @@ export default function App() {
               nextSpecs.roofSlope = data.roofSlope;
             }
             if (data.roofType !== undefined) {
-              nextSpecs.roofType = data.roofType;
+              nextSpecs.roofType = data.roofType === 'Multi-Sloped Hut' ? 'Hut-shaped' : data.roofType;
             }
             if (data.hasWalls !== undefined) {
               nextSpecs.hasWalls = data.hasWalls;
@@ -9946,8 +19593,27 @@ export default function App() {
   const totalPrimaryCost = specs.hasPrimarySteel !== false ? (primaryUnitCost + fabLaborCost + erectLaborCost) * primaryTons : 0;
   const totalSecondaryCost = specs.hasSecondarySteel !== false ? (secondaryUnitCost + secondaryFabLaborCost + secondaryErectLaborCost) * secondaryTons : 0;
 
-  const totalRoofCost = specs.hasRoof !== false ? (costPerRoofSheet + laborPerRoofSheet) * numRoofSheets : 0;
-  const totalWallCost = specs.hasWalls !== false ? (costPerWallSheet + laborPerWallSheet) * totalWallSheets : 0;
+  const effRoofSheetAreaSqm = irregularBomData
+    ? [...irregularBomData.roofStdBuckets, ...irregularBomData.roofTurboBuckets].reduce(
+        (sum, b) => sum + b.pcs * b.lenMeters * roofEffWidth,
+        0
+      )
+    : numRoofSheets * roofAreaPerSheet;
+  const effWallSheetAreaSqm = irregularBomData
+    ? [
+        ...irregularBomData.bottomWallBuckets,
+        ...irregularBomData.sideTopWallBuckets,
+        ...irregularBomData.endTopWallBuckets,
+        ...irregularBomData.gateTopBuckets,
+        ...irregularBomData.louverBotBuckets,
+        ...irregularBomData.louverTopBuckets,
+        ...irregularBomData.winBotBuckets,
+        ...irregularBomData.winTopBuckets,
+      ].reduce((sum, b) => sum + b.pcs * b.lenMeters * wallEffWidth, 0)
+    : totalWallSheets * wallAreaPerSheet;
+
+  const totalRoofCost = specs.hasRoof !== false ? (roofUnitCost + roofLaborCost) * effRoofSheetAreaSqm : 0;
+  const totalWallCost = specs.hasWalls !== false ? (wallUnitCost + wallLaborCost) * effWallSheetAreaSqm : 0;
   const totalHardwareCost = (specs.hasPrimarySteel !== false || specs.hasSecondarySteel !== false) ? hardwareUnitCostPerKg * hardwareQty : 0;
 
   const getAcc = (key: string, defaultQty: number, defaultPrice: number) => {
@@ -9989,55 +19655,127 @@ export default function App() {
   let totalAccessoriesCost = 0;
   if (specs.hasRoof !== false) {
     if (specs.hasRidgeCap !== false && specs.roofType !== 'Single Slope') {
-      const seg = calcAcc([{len: specs.length, runs: 1}], 350);
+      const ridgeRunLen = irregularBomData ? irregularBomData.ridgeSpanM : specs.length;
+      const seg = calcAcc([{len: ridgeRunLen, runs: 1}], 350);
       totalAccessoriesCost += getAcc("ridgeCap", seg.count, seg.piecePrice);
     }
     if (specs.hasGutters !== false) {
-      const runs = specs.roofType === 'Single Slope' ? 1 : 2;
-      const seg = calcAcc([{len: Math.max(0, specs.length), runs}], 400);
+      const gRuns = irregularBomData && irregularBomData.gutterRuns.length > 0
+        ? irregularBomData.gutterRuns
+        : [{len: Math.max(0, specs.length), runs: specs.roofType === 'Single Slope' ? 1 : 2}];
+      const seg = calcAcc(gRuns, 400);
       totalAccessoriesCost += getAcc("gutters", seg.count, seg.piecePrice);
     }
     if (specs.hasGables !== false) {
-      const gConfig = specs.roofType === 'Single Slope' ? [{len: specs.width, runs: 2}, {len: specs.length, runs: 1}] : [{len: specs.width, runs: 2}];
+      const gConfig = irregularBomData && irregularBomData.gableRuns.length > 0
+        ? irregularBomData.gableRuns
+        : (specs.roofType === 'Single Slope' ? [{len: specs.width, runs: 2}, {len: specs.length, runs: 1}] : [{len: specs.width, runs: 2}]);
       const seg = calcAcc(gConfig, 250);
       totalAccessoriesCost += getAcc("gables", seg.count, seg.piecePrice);
     }
     if (specs.hasDownPipes !== false) {
-      const runs = specs.roofType === 'Single Slope' ? 2 : 4;
+      const dpPerSide = getDownpipeZPositions(specs.length).length;
+      const runs = irregularBomData
+        ? irregularBomData.totalDownpipeCount
+        : (specs.roofType === 'Single Slope' ? 1 : 2) * dpPerSide;
       const seg = calcAcc([{len: specs.eaveHeight, runs}], 150);
       totalAccessoriesCost += getAcc("downPipes", seg.count, seg.piecePrice);
     }
-    if (specs.hasTurboVents !== false) {
-      totalAccessoriesCost += getAcc("turboVents", actualTurboVentCount, 3500);
+    if (specs.hasTurboVents !== false && effTurboVentCount > 0) {
+      totalAccessoriesCost += getAcc("turboVents", effTurboVentCount, 3500);
     }
   }
   if (specs.hasCornerFlashing !== false && specs.hasWalls !== false) {
-    const seg = calcAcc([{len: specs.eaveHeight, runs: 4}], 250);
+    const cRuns = irregularBomData && irregularBomData.cornerRuns.length > 0
+      ? irregularBomData.cornerRuns
+      : [{len: specs.eaveHeight, runs: 4}];
+    const seg = calcAcc(cRuns, 250);
     totalAccessoriesCost += getAcc("cornerFlashing", seg.count, seg.piecePrice);
   }
   if (specs.hasEndFlashing !== false && specs.hasWalls !== false) {
-    const seg = calcAcc([{len: specs.width, runs: 2}, {len: specs.length, runs: 2}], 200);
+    const gateDeduct = specs.hasProfileGate !== false && rollingShutterLayout ? rollingShutterLayout.gateWidth : 0;
+    const endFlashingRuns = irregularBomData && irregularBomData.bottomTrimRuns.length > 0
+      ? irregularBomData.bottomTrimRuns
+      : gateDeduct > 0 && rollingShutterLayout
+        ? rollingShutterLayout.isSideWall
+          ? [
+              { len: specs.width, runs: 2 },
+              { len: specs.length, runs: 1 },
+              { len: Math.max(0, specs.length - gateDeduct), runs: 1 },
+            ]
+          : [
+              { len: specs.width, runs: 1 },
+              { len: Math.max(0, specs.width - gateDeduct), runs: 1 },
+              { len: specs.length, runs: 2 },
+            ]
+        : [{ len: specs.width, runs: 2 }, { len: specs.length, runs: 2 }];
+    const seg = calcAcc(endFlashingRuns, 200);
     totalAccessoriesCost += getAcc("endFlashing", seg.count, seg.piecePrice);
   }
-  if (specs.hasLouvers !== false && specs.hasWalls !== false && louverCount > 0) totalAccessoriesCost += getAcc("louvers", louverCount, 2500);
+  if (specs.hasLouvers !== false && specs.hasWalls !== false && effLouverCount > 0) totalAccessoriesCost += getAcc("louvers", effLouverCount, 2500);
   if (specs.hasInsulation !== false) {
-    if (specs.hasRoof !== false) totalAccessoriesCost += getAcc("insulationRoof", Math.ceil(specs.width * specs.length * 1.1), 120);
+    if (specs.hasRoof !== false) totalAccessoriesCost += getAcc("insulationRoof", Math.ceil((irregularBomData ? roofAreaNum : specs.width * specs.length) * 1.1), 120);
     if (specs.hasWalls !== false) totalAccessoriesCost += getAcc("insulationWall", Math.ceil(calculatedWallArea * 1.1), 120);
   }
-  if (specs.hasPolySheets !== false) totalAccessoriesCost += getAcc("polySheets", numPolySheets, 1200);
+  if (specs.hasPolySheets !== false && effNumPolySheets > 0) {
+    if (irregularBomData && irregularBomData.polyBuckets.length > 0) {
+      irregularBomData.polyBuckets.forEach((b, idx) => {
+        const pKey = irregularBomData.polyBuckets.length > 1 ? `polySheets_s${idx}` : 'polySheets';
+        const scaledPrice = Math.max(250, Math.round(1200 * (b.lenMeters / Math.max(1, actualRoofSheetLength))));
+        totalAccessoriesCost += getAcc(pKey, b.pcs, scaledPrice);
+      });
+    } else {
+      totalAccessoriesCost += getAcc("polySheets", effNumPolySheets, 1200);
+    }
+  }
   if (specs.hasSDScrews !== false && specs.hasRoof !== false) totalAccessoriesCost += getAcc("sdScrewsRoof", calculateSDScrews(specs, 'roof'), 3.5);
   if (specs.hasSDScrews !== false && specs.hasWalls !== false) totalAccessoriesCost += getAcc("sdScrewsWall", calculateSDScrews(specs, 'wall'), 3.5);
-  if (specs.hasSilicon !== false) totalAccessoriesCost += getAcc("silicon", Math.ceil(specs.length * specs.width * 0.1), 250);
+  if (specs.hasSilicon !== false) totalAccessoriesCost += getAcc("silicon", Math.ceil(area * 0.1), 250);
   if (specs.hasPVCCaps !== false) totalAccessoriesCost += getAcc("pvcCaps", calculateSDScrews(specs), 0.5);
   if (specs.hasFlanges !== false) {
-     const seg = calcAcc([{len: specs.width, runs: 2}, {len: specs.length, runs: 2}], 150);
+     const flangeRuns = irregularBomData && irregularBomData.bottomTrimRuns.length > 0
+       ? irregularBomData.bottomTrimRuns
+       : [{len: specs.width, runs: 2}, {len: specs.length, runs: 2}];
+     const seg = calcAcc(flangeRuns, 150);
      totalAccessoriesCost += getAcc("flanges", seg.count, seg.piecePrice);
   }
   if (specs.hasProfileGate !== false && specs.hasWalls !== false) totalAccessoriesCost += getAcc("profileGate", 1, 45000);
-  if (specs.hasWindows !== false && specs.hasWalls !== false && windowCount > 0) totalAccessoriesCost += getAcc("windows", windowCount, 6500);
+  if (specs.hasWindows !== false && specs.hasWalls !== false && effWindowCount > 0) totalAccessoriesCost += getAcc("windows", effWindowCount, 6500);
   if (specs.hasCrimpedSheets !== false && specs.hasWalls !== false) {
-     const seg = calcAcc([{len: specs.width, runs: 2}], 500);
-     totalAccessoriesCost += getAcc("crimpedSheets", seg.count, seg.piecePrice);
+     const activeGateWCost = irregularBomData?.gateEdge ? irregularBomData.gateEdge.gateWidth : (rollingShutterLayout ? rollingShutterLayout.gateWidth : 0);
+     const activeGateHCost = irregularBomData?.gateEdge ? irregularBomData.gateEdge.gateHeight : (rollingShutterLayout ? rollingShutterLayout.gateHeight : 0);
+     const gateCanopyDims = activeGateWCost > 0
+       ? getRollingShutterCanopyDims(activeGateHCost, specs.eaveHeight)
+       : null;
+     const gateHostSpan = irregularBomData?.gateEdge
+       ? irregularBomData.gateEdge.edgeLen
+       : (rollingShutterLayout ? (rollingShutterLayout.isSideWall ? specs.length : specs.width) : 0);
+     const gateCanopyLenM =
+       specs.hasProfileGate !== false && activeGateWCost > 0 && gateCanopyDims
+         ? Math.min(Math.max(0.1, gateHostSpan - 0.04), activeGateWCost + 2 * gateCanopyDims.sideMargin)
+         : 0;
+     const gateCrimpPcs = gateCanopyLenM > 0 ? Math.ceil(gateCanopyLenM / wallEffWidth - 0.001) : 0;
+     const gateArcLen = gateCanopyDims ? gateCanopyDims.developedSheetLen : 0.78;
+     const winPlacementCost = getOpeningVerticalPlacement(specs.eaveHeight, specs.highWindVelocity || specs.snowLoad ? 1.0 : 1.5);
+     const winCanopyDimsCost = getWindowCanopyDims(winPlacementCost.wh, specs.eaveHeight, winPlacementCost.wy + winPlacementCost.wh / 2);
+     const singleWinCanopyLenM = wallEffWidth + 2 * winCanopyDimsCost.sideMargin;
+     const winCrimpPcs =
+       specs.hasWindows !== false && effWindowCount > 0
+         ? effWindowCount * Math.ceil(singleWinCanopyLenM / wallEffWidth - 0.001)
+         : 0;
+     if (gateCrimpPcs > 0 || winCrimpPcs > 0) {
+       if (gateCrimpPcs > 0) {
+         const gateCrimpPiecePrice = Math.round(wallEffWidth * gateArcLen * wallUnitCost * 1.35);
+         totalAccessoriesCost += getAcc("crimpedSheets", gateCrimpPcs, gateCrimpPiecePrice);
+       }
+       if (winCrimpPcs > 0) {
+         const winCrimpPiecePrice = Math.round(wallEffWidth * winCanopyDimsCost.developedSheetLen * wallUnitCost * 1.35);
+         totalAccessoriesCost += getAcc("windowProfileCanopy", winCrimpPcs, winCrimpPiecePrice);
+       }
+     } else {
+       const seg = calcAcc([{len: specs.width, runs: 2}], 500);
+       totalAccessoriesCost += getAcc("crimpedSheets", seg.count, seg.piecePrice);
+     }
   }
 
   const subTotal = totalPrimaryCost + totalSecondaryCost + totalRoofCost + totalWallCost + totalHardwareCost + totalAccessoriesCost;
@@ -10054,8 +19792,8 @@ export default function App() {
 
   const erectionPrimaryCost = specs.hasPrimarySteel !== false ? erectLaborCost * primaryTons : 0;
   const erectionSecondaryCost = specs.hasSecondarySteel !== false ? secondaryErectLaborCost * secondaryTons : 0;
-  const erectionRoofCost = specs.hasRoof !== false ? laborPerRoofSheet * numRoofSheets : 0;
-  const erectionWallCost = specs.hasWalls !== false ? laborPerWallSheet * totalWallSheets : 0;
+  const erectionRoofCost = specs.hasRoof !== false ? roofLaborCost * effRoofSheetAreaSqm : 0;
+  const erectionWallCost = specs.hasWalls !== false ? wallLaborCost * effWallSheetAreaSqm : 0;
   const erectionAmountBeforeGst = erectionPrimaryCost + erectionSecondaryCost + erectionRoofCost + erectionWallCost;
   const supplyAmountBeforeGst = Math.max(0, subTotal - erectionAmountBeforeGst) + logisticsCost;
 
@@ -10193,10 +19931,12 @@ export default function App() {
        for (let i = 0; i < roofSheets; i++) {
            const isSkylightCol = specs.hasPolySheets !== false && roofPolyColSet.has(i);
            for (let sec = 0; sec < numSections; sec++) {
-               let pfx = 'roof';
+               let pfx = sec === 0 ? 'd1' : 'd2';
                if (specs.roofType === 'Single Slope') pfx = 'single';
-               if (specs.roofType === 'Multi-Sloped Hut') pfx = `m${sec+1}`;
-               const c = isSkylightCol ? (specs.roofColor || '#0089b6') : getCol(`${pfx}_sheet_${i}_seg_0`, specs.roofColor || '#0089b6', 'roof');
+               else if (specs.roofType === 'Curved') pfx = 'curved';
+               else if (specs.roofType === 'Multi-Sloped Hut') pfx = `m${sec+1}`;
+               const key = pfx === 'curved' ? `curved_sheet_${i}_seg_0` : `${pfx}_sheet_${i}_seg_0_0`;
+               const c = normalizeHexColor(isSkylightCol ? (specs.roofColor || '#0089b6') : getCol(key, specs.roofColor || '#0089b6', 'roof'));
                tallies[c] = (tallies[c] || 0) + perRoofShoot;
            }
        }
@@ -10387,10 +20127,13 @@ export default function App() {
         const girtProfile = specs.girtProfile || '2 x 38 x 38 x 6000mm -14kg';
         const girtUnitWt = getUnitWeight(girtProfile, 14);
         const girtTons = effectiveSecondary * (1 - purlinRatio);
-        const girtPcs = Math.ceil((girtRuns * specs.length * 2 + girtRuns * specs.width * 2) / 6);
+        const totalGirtRunM = irregularBomData
+          ? girtRuns * irregularBomData.perimeterM
+          : girtRuns * specs.length * 2 + girtRuns * specs.width * 2;
+        const girtPcs = Math.ceil(totalGirtRunM / 6);
         const girtPricePerPc = (secondaryUnitCost / 1000) * girtUnitWt;
 
-        const girtRow = formatRow('girts_girtprofile', `Girts (${girtProfile}) - Total: ${dimensionUnit === 'ft' ? ((girtRuns * specs.length * 2 + girtRuns * specs.width * 2) * 3.28084).toFixed(1) : (girtRuns * specs.length * 2 + girtRuns * specs.width * 2).toFixed(1)}${dimensionUnit === 'ft' ? 'ft' : 'm'}`, dimensionUnit === 'ft' ? '20ft pcs' : '6m pcs', girtPcs, Math.round(girtPricePerPc));
+        const girtRow = formatRow('girts_girtprofile', `Girts (${girtProfile}) - Total: ${dimensionUnit === 'ft' ? (totalGirtRunM * 3.28084).toFixed(1) : totalGirtRunM.toFixed(1)}${dimensionUnit === 'ft' ? 'ft' : 'm'}`, dimensionUnit === 'ft' ? '20ft pcs' : '6m pcs', girtPcs, Math.round(girtPricePerPc));
         if (girtRow) {
            createSection('Girts', [girtRow]);
         }
@@ -10399,179 +20142,182 @@ export default function App() {
 
     // Sheeting
     const sheetingRows: any[] = [];
-    const getColorName = (hex: string | undefined, defaultColorVal: string) => {
-        const colorHex = hex || defaultColorVal;
-        const standardColor = STANDARD_COLORS.find(c => c.hex.toLowerCase() === colorHex.toLowerCase());
-        return standardColor ? standardColor.name : colorHex;
+    const getColorName = (hex: string | undefined, defaultColorVal: string) =>
+      getColorDisplayName(hex, defaultColorVal);
+
+    const pushColorCountRows = (
+      keyBase: string,
+      title: string,
+      sizeFmt: string,
+      colorCounts: Record<string, number>,
+      unitPrice: number
+    ) => {
+      const entries = Object.entries(colorCounts).filter(([, qty]) => qty > 0);
+      entries.forEach(([colorHex, qty], idx) => {
+        const colLabel = getColorName(colorHex, specs.roofColor || '#0089b6');
+        const rowKey = entries.length > 1 ? `${keyBase}_c${idx}` : keyBase;
+        const r = formatRow(rowKey, `${title} - ${colLabel} (${sizeFmt} pcs)`, 'units', qty, unitPrice);
+        if (r) sheetingRows.push(r);
+      });
+    };
+
+    const pushRoofSizeBucketRows = (
+      prefixKey: string,
+      labelTitle: string,
+      buckets: SheetSizeBucket[]
+    ) => {
+      const multipleSizes = buckets.length > 1;
+      buckets.forEach((bucket, idx) => {
+        const suffix = multipleSizes ? `_s${idx}` : '';
+        const unitPrice = Math.round(roofEffWidth * bucket.lenMeters * roofUnitCost);
+        const colorEntries = Object.entries(bucket.colorCounts).filter(([, qty]) => qty > 0);
+        colorEntries.forEach(([colorHex, qty], cIdx) => {
+          const colLabel = getColorName(colorHex, specs.roofColor || '#0089b6');
+          const cSuffix = colorEntries.length > 1 ? `_c${cIdx}` : '';
+          const r = formatRow(`${prefixKey}${suffix}${cSuffix}`, `${labelTitle} - ${colLabel} (${bucket.label} pcs)`, 'units', qty, unitPrice);
+          if (r) sheetingRows.push(r);
+        });
+      });
     };
 
     if (specs.hasRoof !== false) {
-      const mainColName = getColorName(specs.roofColor, '#0089b6');
-      const stdFormattedLength = dimensionUnit === 'ft' ? (actualRoofSheetLength * 3.28084).toFixed(1) : actualRoofSheetLength.toFixed(1);
-      const turboFormattedLength = dimensionUnit === 'ft' ? turboVentSheetLenFt.toFixed(1) : turboVentSheetLenMeters.toFixed(2);
-      
-      if (specs.hasTurboVents !== false && totalTurboVentSheets > 0) {
-        if (specs.alternateRoofColors) {
-          const altColName = getColorName(specs.alternateRoofColor, '#d3d3d3');
-          const stdMainQty = Math.max(0, Math.round(totalStandardRoofSheets * (numMainRoofSheets / (numRoofSheets || 1))));
-          const stdAltQty = Math.max(0, totalStandardRoofSheets - stdMainQty);
-          
-          const turboMainQty = Math.max(0, Math.round(totalTurboVentSheets * (numMainRoofSheets / (numRoofSheets || 1))));
-          const turboAltQty = Math.max(0, totalTurboVentSheets - turboMainQty);
-
-          if (stdMainQty > 0) {
-            const rRowStdMain = formatRow('roof_sheeting_std_main', `Standard Roof Sheeting - ${mainColName} (${stdFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', stdMainQty, Math.round(costPerStandardRoofSheet));
-            if (rRowStdMain) sheetingRows.push(rRowStdMain);
-          }
-          if (stdAltQty > 0) {
-            const rRowStdAlt = formatRow('roof_sheeting_std_alt', `Standard Roof Sheeting - ${altColName} (${stdFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', stdAltQty, Math.round(costPerStandardRoofSheet));
-            if (rRowStdAlt) sheetingRows.push(rRowStdAlt);
-          }
-          if (turboMainQty > 0) {
-            const rRowTurboMain = formatRow('roof_sheeting_turbo_main', `Turbo Vent Base Roof Sheeting - ${mainColName} (${turboFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', turboMainQty, Math.round(costPerTurboRoofSheet));
-            if (rRowTurboMain) sheetingRows.push(rRowTurboMain);
-          }
-          if (turboAltQty > 0) {
-            const rRowTurboAlt = formatRow('roof_sheeting_turbo_alt', `Turbo Vent Base Roof Sheeting - ${altColName} (${turboFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', turboAltQty, Math.round(costPerTurboRoofSheet));
-            if (rRowTurboAlt) sheetingRows.push(rRowTurboAlt);
-          }
-        } else {
-          if (totalStandardRoofSheets > 0) {
-            const rRowStd = formatRow('roof_sheeting_std', `Standard Roof Sheeting - ${mainColName} (${stdFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', totalStandardRoofSheets, Math.round(costPerStandardRoofSheet));
-            if (rRowStd) sheetingRows.push(rRowStd);
-          }
-          if (totalTurboVentSheets > 0) {
-            const rRowTurbo = formatRow('roof_sheeting_turbo', `Turbo Vent Base Roof Sheeting - ${mainColName} (${turboFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', totalTurboVentSheets, Math.round(costPerTurboRoofSheet));
-            if (rRowTurbo) sheetingRows.push(rRowTurbo);
-          }
+      if (irregularBomData) {
+        // Itemize EVERY automatically adjusted irregular-boundary roof sheet length & color
+        if (irregularBomData.roofStdBuckets.length > 0) {
+          pushRoofSizeBucketRows(
+            'roof_sheeting_irreg',
+            `Roof Sheeting (${irregularBomData.label})`,
+            irregularBomData.roofStdBuckets
+          );
+        }
+        if (specs.hasTurboVents !== false && irregularBomData.roofTurboBuckets.length > 0) {
+          pushRoofSizeBucketRows(
+            'roof_sheeting_irreg_turbo',
+            `Turbo Vent Base Roof Sheeting (${irregularBomData.label})`,
+            irregularBomData.roofTurboBuckets
+          );
         }
       } else {
-        if (specs.alternateRoofColors) {
-          const altColName = getColorName(specs.alternateRoofColor, '#d3d3d3');
-          const rRowMain = formatRow('roof_sheeting_main', `Roof Sheeting - ${mainColName} (${stdFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', numMainRoofSheets, Math.round(costPerStandardRoofSheet));
-          if (rRowMain) sheetingRows.push(rRowMain);
-          
-          const rRowAlt = formatRow('roof_sheeting_alt', `Roof Sheeting - ${altColName} (${stdFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', numAltRoofSheets, Math.round(costPerStandardRoofSheet));
-          if (rRowAlt) sheetingRows.push(rRowAlt);
+        const stdFormattedLength = dimensionUnit === 'ft' ? (actualRoofSheetLength * 3.28084).toFixed(1) : actualRoofSheetLength.toFixed(1);
+        const turboFormattedLength = dimensionUnit === 'ft' ? turboVentSheetLenFt.toFixed(1) : turboVentSheetLenMeters.toFixed(2);
+        const unitSuffix = dimensionUnit === 'ft' ? 'ft' : 'm';
+
+        if (specs.roofType === 'Multi-Sloped Hut') {
+          const hSteep = (specs.width / 4) * (specs.roofSlope * 1.5 / 100);
+          const hShallow = (specs.width / 4) * (specs.roofSlope * 0.5 / 100);
+          const rlSteepTotal = Math.sqrt(Math.pow(specs.width / 4, 2) + Math.pow(hSteep, 2)) + modelEaveOverhang;
+          const rlShallowTotal = Math.sqrt(Math.pow(specs.width / 4, 2) + Math.pow(hShallow, 2));
+          const segsSteep = Math.max(1, Math.ceil(rlSteepTotal / 6));
+          const segsShallow = Math.max(1, Math.ceil(rlShallowTotal / 6));
+          const lenSteep = segsSteep > 1 ? (rlSteepTotal + (segsSteep - 1) * roofOverlap) / segsSteep : rlSteepTotal;
+          const lenShallow = segsShallow > 1 ? (rlShallowTotal + (segsShallow - 1) * roofOverlap) / segsShallow : rlShallowTotal;
+          const steepFmt = dimensionUnit === 'ft' ? `${(lenSteep * 3.28084).toFixed(1)}ft` : `${lenSteep.toFixed(2)}m`;
+          const shallowFmt = dimensionUnit === 'ft' ? `${(lenShallow * 3.28084).toFixed(1)}ft` : `${lenShallow.toFixed(2)}m`;
+          const steepUnitPrice = Math.round(roofEffWidth * lenSteep * roofUnitCost);
+          const shallowUnitPrice = Math.round(roofEffWidth * lenShallow * roofUnitCost);
+
+          pushColorCountRows('roof_sheeting_steep', 'Roof Sheeting (Lower Steep Slope)', steepFmt, itemizedRoofColorData.steepColors, steepUnitPrice);
+          pushColorCountRows('roof_sheeting_shallow', 'Roof Sheeting (Upper Shallow Slope)', shallowFmt, itemizedRoofColorData.shallowColors, shallowUnitPrice);
+          if (specs.hasTurboVents !== false) {
+            pushColorCountRows('roof_sheeting_turbo', 'Turbo Vent Base Roof Sheeting', `${turboFormattedLength}${unitSuffix}`, itemizedRoofColorData.turboColors, Math.round(costPerTurboRoofSheet));
+          }
+        } else if (specs.hasTurboVents !== false && Object.keys(itemizedRoofColorData.turboColors).length > 0) {
+          pushColorCountRows('roof_sheeting_std', 'Standard Roof Sheeting', `${stdFormattedLength}${unitSuffix}`, itemizedRoofColorData.stdColors, Math.round(costPerStandardRoofSheet));
+          pushColorCountRows('roof_sheeting_turbo', 'Turbo Vent Base Roof Sheeting', `${turboFormattedLength}${unitSuffix}`, itemizedRoofColorData.turboColors, Math.round(costPerTurboRoofSheet));
         } else {
-          const rRow = formatRow('roof_sheeting', `Roof Sheeting - ${mainColName} (${stdFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', numRoofSheets, Math.round(costPerStandardRoofSheet));
-          if (rRow) sheetingRows.push(rRow);
+          pushColorCountRows('roof_sheeting', 'Roof Sheeting', `${stdFormattedLength}${unitSuffix}`, itemizedRoofColorData.stdColors, Math.round(costPerStandardRoofSheet));
         }
       }
     }
     if (specs.hasWalls !== false) {
-      const mainColName = getColorName(specs.wallColor, '#0089b6');
-      const altColName = getColorName(specs.alternateWallColor, '#d3d3d3');
       const isCustomOrStock = specs.wallSheetLengthMode === 'standard' || specs.wallSheetLengthMode === 'custom';
-      const fmtSheetLen = (lenMeters: number) =>
-        dimensionUnit === 'ft' ? `${(lenMeters * 3.28084).toFixed(1)}ft` : `${lenMeters.toFixed(2)}m`;
+
+      const pushWallSizeBucketRows = (
+        prefixKey: string,
+        labelTitle: string,
+        buckets: SheetSizeBucket[]
+      ) => {
+        const multipleSizes = buckets.length > 1;
+        buckets.forEach((bucket, idx) => {
+          const suffix = multipleSizes ? `_s${idx}` : '';
+          const unitPrice = Math.round(wallEffWidth * bucket.lenMeters * wallUnitCost);
+          const colorEntries = Object.entries(bucket.colorCounts).filter(([, qty]) => qty > 0);
+          colorEntries.forEach(([colorHex, qty], cIdx) => {
+            const colLabel = getColorName(colorHex, specs.wallColor || '#0089b6');
+            const cSuffix = colorEntries.length > 1 ? `_c${cIdx}` : '';
+            const r = formatRow(`${prefixKey}${suffix}${cSuffix}`, `${labelTitle} - ${colLabel} (${bucket.label} pcs)`, 'units', qty, unitPrice);
+            if (r) sheetingRows.push(r);
+          });
+        });
+      };
 
       if (isCustomOrStock) {
         const selectedLenMeters = effectiveSideSheetLen;
         const wFormattedLength = dimensionUnit === 'ft' ? (selectedLenMeters * 3.28084).toFixed(1) : selectedLenMeters.toFixed(1);
-        const labelText = specs.wallSheetLengthMode === 'standard' 
-          ? `Wall Cladding (Stock ${wFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs) - ${mainColName}`
-          : `Wall Cladding (Custom ${wFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs) - ${mainColName}`;
-        
-        if (specs.alternateWallColors) {
-          if (standardTotalMainWallSheets > 0) {
-            const wRowMain = formatRow('wall_cladding_main', `${labelText} (Primary)`, 'units', standardTotalMainWallSheets, Math.round(costPerWallSheet));
-            if (wRowMain) sheetingRows.push(wRowMain);
-          }
-          if (standardTotalAltWallSheets > 0) {
-            const wRowAlt = formatRow('wall_cladding_alt', `${labelText} (Alternate)`, 'units', standardTotalAltWallSheets, Math.round(costPerWallSheet));
-            if (wRowAlt) sheetingRows.push(wRowAlt);
-          }
-        } else if (standardTotalWallSheets > 0) {
-          const wRow = formatRow('wall_cladding', labelText, 'units', standardTotalWallSheets, Math.round(costPerWallSheet));
-          if (wRow) sheetingRows.push(wRow);
+        const modePrefix = specs.wallSheetLengthMode === 'standard' ? 'Stock' : 'Custom';
+        const targetStockQty = irregularBomData ? irregularBomData.totalBaseWallPcs : standardTotalWallSheets;
+        const aggWallColorCounts: Record<string, number> = {};
+        [...activeBottomWallBuckets, ...activeSidewallBuckets, ...activeEndwallBuckets].forEach((b) => {
+          Object.entries(b.colorCounts).forEach(([hex, qty]) => {
+            aggWallColorCounts[hex] = (aggWallColorCounts[hex] || 0) + qty;
+          });
+        });
+        const aggTotal = Object.values(aggWallColorCounts).reduce((s, n) => s + n, 0);
+        const colorEntries = Object.entries(aggWallColorCounts).filter(([, qty]) => qty > 0);
+        if (colorEntries.length > 0 && targetStockQty > 0) {
+          let remaining = targetStockQty;
+          colorEntries.forEach(([hex, qty], idx) => {
+            const scaledQty =
+              idx === colorEntries.length - 1
+                ? Math.max(0, remaining)
+                : Math.min(remaining, Math.max(1, Math.round((qty / Math.max(1, aggTotal)) * targetStockQty)));
+            remaining -= scaledQty;
+            if (scaledQty > 0) {
+              const colLabel = getColorName(hex, specs.wallColor || '#0089b6');
+              const r = formatRow(
+                colorEntries.length > 1 ? `wall_cladding_c${idx}` : 'wall_cladding',
+                `Wall Cladding (${modePrefix} ${wFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs) - ${colLabel}`,
+                'units',
+                scaledQty,
+                Math.round(wallEffWidth * selectedLenMeters * wallUnitCost)
+              );
+              if (r) sheetingRows.push(r);
+            }
+          });
         }
       } else {
-        // Calculated per wall geometry (Sidewalls vs Gable/Endwalls)
-        const sideFormattedLength = dimensionUnit === 'ft' ? (effectiveSideSheetLen * 3.28084).toFixed(1) : effectiveSideSheetLen.toFixed(1);
-        const endFormattedLength = dimensionUnit === 'ft' ? (effectiveEndSheetLen * 3.28084).toFixed(1) : effectiveEndSheetLen.toFixed(1);
-
-        const sideSheetArea = wallEffWidth * effectiveSideSheetLen;
-        const endSheetArea = wallEffWidth * effectiveEndSheetLen;
-        const sideCostPerSheet = sideSheetArea * wallUnitCost;
-        const endCostPerSheet = endSheetArea * wallUnitCost;
-
-        if (specs.alternateWallColors) {
-          if (standardSideMainQty > 0) {
-            const sideMainRow = formatRow('wall_cladding_side_main', `Sidewall Cladding - ${mainColName} (${sideFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', standardSideMainQty, Math.round(sideCostPerSheet));
-            if (sideMainRow) sheetingRows.push(sideMainRow);
-          }
-          if (standardSideAltQty > 0) {
-            const sideAltRow = formatRow('wall_cladding_side_alt', `Sidewall Cladding - ${altColName} (${sideFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', standardSideAltQty, Math.round(sideCostPerSheet));
-            if (sideAltRow) sheetingRows.push(sideAltRow);
-          }
-          if (standardEndMainQty > 0) {
-            const endMainRow = formatRow('wall_cladding_end_main', `Endwall / Gable Cladding - ${mainColName} (${endFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', standardEndMainQty, Math.round(endCostPerSheet));
-            if (endMainRow) sheetingRows.push(endMainRow);
-          }
-          if (standardEndAltQty > 0) {
-            const endAltRow = formatRow('wall_cladding_end_alt', `Endwall / Gable Cladding - ${altColName} (${endFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', standardEndAltQty, Math.round(endCostPerSheet));
-            if (endAltRow) sheetingRows.push(endAltRow);
-          }
-        } else {
-          if (standardSideWallSheets > 0) {
-            const sideRow = formatRow('wall_cladding_side', `Sidewall Cladding - ${mainColName} (${sideFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', standardSideWallSheets, Math.round(sideCostPerSheet));
-            if (sideRow) sheetingRows.push(sideRow);
-          }
-          if (standardEndWallSheets > 0) {
-            const endRow = formatRow('wall_cladding_end', `Endwall / Gable Cladding - ${mainColName} (${endFormattedLength}${dimensionUnit === 'ft' ? 'ft' : 'm'} pcs)`, 'units', standardEndWallSheets, Math.round(endCostPerSheet));
-            if (endRow) sheetingRows.push(endRow);
-          }
+        // Uniform bottom cladding sheets across all walls + varying top cladding sheets itemized by cut length & color
+        if (activeBottomWallBuckets.length > 0) {
+          pushWallSizeBucketRows('wall_cladding_bot', 'Bottom Wall Cladding (Uniform)', activeBottomWallBuckets);
+        }
+        if (activeSidewallBuckets.length > 0) {
+          pushWallSizeBucketRows('wall_cladding_side', 'Sidewall Top Cladding', activeSidewallBuckets);
+        }
+        if (activeEndwallBuckets.length > 0) {
+          pushWallSizeBucketRows('wall_cladding_end', 'Endwall / Gable Top Cladding', activeEndwallBuckets);
         }
       }
 
-      // Helper to append sheet-aligned cut cladding rows for Louver & Window columns (Bottom & Top sheets)
-      const pushOpeningCladdingRows = (
-        prefixKey: string,
-        labelTitle: string,
-        stats: typeof louverCladdingStats
-      ) => {
-        if (stats.bottomPcs > 0) {
-          const bLenStr = fmtSheetLen(stats.avgBottomLen);
-          const bUnitCost = Math.round(wallEffWidth * stats.avgBottomLen * wallUnitCost);
-          if (specs.alternateWallColors) {
-            if (stats.bottomMainPcs > 0) {
-              const r = formatRow(`${prefixKey}_bot_main`, `${labelTitle} (Bottom) - ${mainColName} (${bLenStr} pcs)`, 'units', stats.bottomMainPcs, bUnitCost);
-              if (r) sheetingRows.push(r);
-            }
-            if (stats.bottomAltPcs > 0) {
-              const r = formatRow(`${prefixKey}_bot_alt`, `${labelTitle} (Bottom) - ${altColName} (${bLenStr} pcs)`, 'units', stats.bottomAltPcs, bUnitCost);
-              if (r) sheetingRows.push(r);
-            }
-          } else {
-            const r = formatRow(`${prefixKey}_bot`, `${labelTitle} (Bottom) - ${mainColName} (${bLenStr} pcs)`, 'units', stats.bottomPcs, bUnitCost);
-            if (r) sheetingRows.push(r);
-          }
-        }
-        if (stats.topPcs > 0) {
-          const tLenStr = fmtSheetLen(stats.avgTopLen);
-          const tUnitCost = Math.round(wallEffWidth * stats.avgTopLen * wallUnitCost);
-          if (specs.alternateWallColors) {
-            if (stats.topMainPcs > 0) {
-              const r = formatRow(`${prefixKey}_top_main`, `${labelTitle} (Top) - ${mainColName} (${tLenStr} pcs)`, 'units', stats.topMainPcs, tUnitCost);
-              if (r) sheetingRows.push(r);
-            }
-            if (stats.topAltPcs > 0) {
-              const r = formatRow(`${prefixKey}_top_alt`, `${labelTitle} (Top) - ${altColName} (${tLenStr} pcs)`, 'units', stats.topAltPcs, tUnitCost);
-              if (r) sheetingRows.push(r);
-            }
-          } else {
-            const r = formatRow(`${prefixKey}_top`, `${labelTitle} (Top) - ${mainColName} (${tLenStr} pcs)`, 'units', stats.topPcs, tUnitCost);
-            if (r) sheetingRows.push(r);
-          }
-        }
-      };
-
-      if (louverCount > 0) {
-        pushOpeningCladdingRows('wall_cladding_louver', 'Louver Cladding Sheeting', louverCladdingStats);
+      // Rolling Shutter Gate Top Sheeting rows — itemized by exact cut length & color across sloped gable / irregular columns
+      if (activeGateBuckets.length > 0) {
+        pushWallSizeBucketRows('wall_cladding_gate', 'Rolling Shutter Gate Top Cladding', activeGateBuckets);
       }
-      if (windowCount > 0) {
-        pushOpeningCladdingRows('wall_cladding_window', 'Window Cladding Sheeting', windowCladdingStats);
+
+      if (effLouverCount > 0) {
+        if (activeLouverBotBuckets.length > 0) {
+          pushWallSizeBucketRows('wall_cladding_louver_bot', 'Louver Cladding Sheeting (Bottom)', activeLouverBotBuckets);
+        }
+        if (activeLouverTopBuckets.length > 0) {
+          pushWallSizeBucketRows('wall_cladding_louver_top', 'Louver Cladding Sheeting (Top)', activeLouverTopBuckets);
+        }
+      }
+      if (effWindowCount > 0) {
+        if (activeWinBotBuckets.length > 0) {
+          pushWallSizeBucketRows('wall_cladding_window_bot', 'Window Cladding Sheeting (Bottom)', activeWinBotBuckets);
+        }
+        if (activeWinTopBuckets.length > 0) {
+          pushWallSizeBucketRows('wall_cladding_window_top', 'Window Cladding Sheeting (Top)', activeWinTopBuckets);
+        }
       }
     }
     if (sheetingRows.length > 0) {
@@ -10598,50 +20344,148 @@ export default function App() {
 
     if (specs.hasRoof !== false) {
         if (specs.hasRidgeCap !== false && specs.roofType !== 'Single Slope') {
-            const seg = calcAcc([{len: specs.length, runs: 1}], 350);
-            accRows.push(override("ridgeCap", "Plain Ridge", formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+            const ridgeRunLen = irregularBomData ? irregularBomData.ridgeSpanM : specs.length;
+            const seg = calcAcc([{len: ridgeRunLen, runs: 1}], 350);
+            accRows.push(override("ridgeCap", `Plain Ridge - ${getColorName(specs.ridgeCapColor, '#0089b6')}`, formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
         }
         if (specs.hasGutters !== false) {
-            const runs = specs.roofType === 'Single Slope' ? 1 : 2;
-            const seg = calcAcc([{len: Math.max(0, specs.length), runs}], 400);
-            accRows.push(override("gutters", "Gutters", formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+            const gRuns = irregularBomData && irregularBomData.gutterRuns.length > 0
+              ? irregularBomData.gutterRuns
+              : [{len: Math.max(0, specs.length), runs: specs.roofType === 'Single Slope' ? 1 : 2}];
+            const seg = calcAcc(gRuns, 400);
+            accRows.push(override("gutters", `Gutters - ${getColorName(specs.gutterColor, '#0089b6')}`, formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
         }
         if (specs.hasGables !== false) {
-            const gConfig = specs.roofType === 'Single Slope' ? [{len: specs.width, runs: 2}, {len: specs.length, runs: 1}] : [{len: specs.width, runs: 2}];
+            const gConfig = irregularBomData && irregularBomData.gableRuns.length > 0
+              ? irregularBomData.gableRuns
+              : (specs.roofType === 'Single Slope' ? [{len: specs.width, runs: 2}, {len: specs.length, runs: 1}] : [{len: specs.width, runs: 2}]);
             const seg = calcAcc(gConfig, 250);
-            accRows.push(override("gables", "Gable / Rake Flashing", formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+            accRows.push(override("gables", `Gable / Rake Flashing - ${getColorName(specs.gableColor, '#0089b6')}`, formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
         }
         if (specs.hasDownPipes !== false) {
-            const runs = specs.roofType === 'Single Slope' ? 2 : 4;
-            const seg = calcAcc([{len: specs.eaveHeight, runs}], 150);
-            accRows.push(override("downPipes", "Down Pipes", formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+            const dpRunsCount = irregularBomData
+              ? irregularBomData.totalDownpipeCount
+              : (specs.roofType === 'Single Slope' ? 1 : 2) * getDownpipeZPositions(specs.length).length;
+            if (dpRunsCount > 0) {
+              const seg = calcAcc([{len: specs.eaveHeight, runs: dpRunsCount}], 150);
+              accRows.push(override("downPipes", `Box-Profile Down Pipes (100×120mm @ 6m c/c) - ${getColorName(specs.downPipeColor, '#0089b6')}`, formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+            }
         }
-        if (specs.hasTurboVents !== false) {
-            accRows.push(override("turboVents", "Turbo Vents", "units", actualTurboVentCount, 3500));
+        if (specs.hasTurboVents !== false && effTurboVentCount > 0) {
+            accRows.push(override("turboVents", "Turbo Vents", "units", effTurboVentCount, 3500));
         }
     }
     if (specs.hasCornerFlashing !== false && specs.hasWalls !== false) {
-        const seg = calcAcc([{len: specs.eaveHeight, runs: 4}], 250);
-        accRows.push(override("cornerFlashing", "Corner Flashing", formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+        const cRuns = irregularBomData && irregularBomData.cornerRuns.length > 0
+          ? irregularBomData.cornerRuns
+          : [{len: specs.eaveHeight, runs: 4}];
+        const seg = calcAcc(cRuns, 250);
+        accRows.push(override("cornerFlashing", `Corner Flashing - ${getColorName(specs.cornerFlashingColor, '#0089b6')}`, formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
     }
     if (specs.hasEndFlashing !== false && specs.hasWalls !== false) {
-        const seg = calcAcc([{len: specs.width, runs: 2}, {len: specs.length, runs: 2}], 200);
-        accRows.push(override("endFlashing", "Bottom Trim", formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+        const gateDeduct = specs.hasProfileGate !== false && rollingShutterLayout ? rollingShutterLayout.gateWidth : 0;
+        const endFlashingRuns = irregularBomData && irregularBomData.bottomTrimRuns.length > 0
+          ? irregularBomData.bottomTrimRuns
+          : gateDeduct > 0 && rollingShutterLayout
+            ? rollingShutterLayout.isSideWall
+              ? [
+                  { len: specs.width, runs: 2 },
+                  { len: specs.length, runs: 1 },
+                  { len: Math.max(0, specs.length - gateDeduct), runs: 1 },
+                ]
+              : [
+                  { len: specs.width, runs: 1 },
+                  { len: Math.max(0, specs.width - gateDeduct), runs: 1 },
+                  { len: specs.length, runs: 2 },
+                ]
+            : [{ len: specs.width, runs: 2 }, { len: specs.length, runs: 2 }];
+        const seg = calcAcc(endFlashingRuns, 200);
+        accRows.push(override("endFlashing", `Bottom Trim - ${getColorName(specs.endFlashingColor, '#0089b6')}`, formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
     }
-    if (specs.hasLouvers !== false && specs.hasWalls !== false && louverCount > 0) accRows.push(override("louvers", `Louvers (${formatOpeningSize(wallEffWidth, bomLouverH)})`, "units", louverCount, 2500));
+    if (specs.hasLouvers !== false && specs.hasWalls !== false && effLouverCount > 0) {
+      accRows.push(override("louvers", `Louvers (${formatOpeningSize(wallEffWidth, bomLouverH)})`, "units", effLouverCount, 2500));
+    }
     if (specs.hasInsulation !== false) {
-      if (specs.hasRoof !== false) accRows.push(override("insulationRoof", "Air Bubble Insulation (Roof)", "sqm", Math.ceil(specs.width * specs.length * 1.1), 120));
-      if (specs.hasWalls !== false) accRows.push(override("insulationWall", "Air Bubble Insulation (Wall)", "sqm", Math.ceil(calculatedWallArea * 1.1), 120));
+      if (specs.hasRoof !== false) accRows.push(override("insulationRoof", "Air Bubble Insulation - Silver Foil (Roof)", "sqm", Math.ceil((irregularBomData ? roofAreaNum : specs.width * specs.length) * 1.1), 120));
+      if (specs.hasWalls !== false) accRows.push(override("insulationWall", "Air Bubble Insulation - Silver Foil (Wall)", "sqm", Math.ceil(calculatedWallArea * 1.1), 120));
     }
-    if (specs.hasPolySheets !== false) {
-        accRows.push(override("polySheets", "Polycarbonate Sheets", formatAccUnit(actualRoofSheetLength), numPolySheets, 1200));
+    if (specs.hasPolySheets !== false && specs.hasRoof !== false) {
+        if (irregularBomData && irregularBomData.polyBuckets.length > 0) {
+          irregularBomData.polyBuckets.forEach((b, idx) => {
+            const pKey = irregularBomData.polyBuckets.length > 1 ? `polySheets_s${idx}` : 'polySheets';
+            const scaledPrice = Math.max(350, Math.round((b.lenMeters / Math.max(1, actualRoofSheetLength)) * 1200));
+            accRows.push(override(pKey, `Polycarbonate Sheets (${irregularBomData.label})`, `${b.label} pcs`, b.pcs, scaledPrice));
+          });
+        } else {
+          accRows.push(override("polySheets", "Polycarbonate Sheets", formatAccUnit(actualRoofSheetLength), effNumPolySheets, 1200));
+        }
     }
-    if (specs.hasSilicon !== false) accRows.push(override("silicon", "Silicon Sealant", "tubes", Math.ceil(specs.length * specs.width * 0.1), 250));
-    if (specs.hasProfileGate !== false && specs.hasWalls !== false) accRows.push(override("profileGate", "Profile Gate (Sliding)", "unit", 1, 45000));
-    if (specs.hasWindows !== false && specs.hasWalls !== false && windowCount > 0) accRows.push(override("windows", `Aluminum Windows (${formatOpeningSize(wallEffWidth, bomWinH)})`, "units", windowCount, 6500));
+    if (specs.hasSilicon !== false) accRows.push(override("silicon", "Silicon Sealant", "tubes", Math.ceil(area * 0.1), 250));
+    if (specs.hasProfileGate !== false && specs.hasWalls !== false) {
+      const gateDims = irregularBomData?.gateEdge
+        ? { w: irregularBomData.gateEdge.gateWidth, h: irregularBomData.gateEdge.gateHeight }
+        : rollingShutterLayout
+        ? { w: rollingShutterLayout.gateWidth, h: rollingShutterLayout.gateHeight }
+        : null;
+      const shutterSizeLabel = gateDims ? ` (${formatOpeningSize(gateDims.w, gateDims.h)})` : '';
+      accRows.push(override("profileGate", `Rolling Shutter${shutterSizeLabel}`, "unit", 1, 45000));
+    }
+    if (specs.hasWindows !== false && specs.hasWalls !== false && effWindowCount > 0) {
+      accRows.push(override("windows", `Aluminum Windows (${formatOpeningSize(wallEffWidth, bomWinH)})`, "units", effWindowCount, 6500));
+    }
     if (specs.hasCrimpedSheets !== false && specs.hasWalls !== false) {
-        const seg = calcAcc([{len: specs.width, runs: 2}], 500);
-        accRows.push(override("crimpedSheets", "Crimped Sheets", formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+        const crimpColLabel = getColorName(specs.crimpedSheetsColor, specs.wallColor || specs.roofColor || '#0089b6');
+        const wallProfLabel = specs.wallProfile || '7v Profile';
+        const activeGateW = irregularBomData?.gateEdge ? irregularBomData.gateEdge.gateWidth : (rollingShutterLayout ? rollingShutterLayout.gateWidth : 0);
+        const activeGateH = irregularBomData?.gateEdge ? irregularBomData.gateEdge.gateHeight : (rollingShutterLayout ? rollingShutterLayout.gateHeight : 0);
+        const gateCanopyDims = activeGateH > 0 ? getRollingShutterCanopyDims(activeGateH, specs.eaveHeight) : null;
+        const gateHostSpan = irregularBomData?.gateEdge
+          ? irregularBomData.gateEdge.edgeLen
+          : rollingShutterLayout
+          ? (rollingShutterLayout.isSideWall ? specs.length : specs.width)
+          : 0;
+        const gateCanopyLenM =
+          specs.hasProfileGate !== false && activeGateW > 0 && gateCanopyDims
+            ? Math.min(Math.max(0.1, gateHostSpan - 0.04), activeGateW + 2 * gateCanopyDims.sideMargin)
+            : 0;
+        const gateCrimpPcs = gateCanopyLenM > 0 ? Math.ceil(gateCanopyLenM / wallEffWidth - 0.001) : 0;
+        const gateArcLen = gateCanopyDims ? gateCanopyDims.developedSheetLen : 0.78;
+        const winPlacementBom = getOpeningVerticalPlacement(specs.eaveHeight, girtSpacingBom);
+        const winCanopyDimsBom = getWindowCanopyDims(bomWinH, specs.eaveHeight, winPlacementBom.wy + bomWinH / 2);
+        const singleWinCanopyLenM = wallEffWidth + 2 * winCanopyDimsBom.sideMargin;
+        const winCrimpPcs =
+          specs.hasWindows !== false && effWindowCount > 0
+            ? effWindowCount * Math.ceil(singleWinCanopyLenM / wallEffWidth - 0.001)
+            : 0;
+        if (gateCrimpPcs > 0 || winCrimpPcs > 0) {
+          if (gateCrimpPcs > 0) {
+            const gateCrimpPiecePrice = Math.round(wallEffWidth * gateArcLen * wallUnitCost * 1.35);
+            accRows.push(
+              override(
+                "crimpedSheets",
+                `Rolling Shutter Profile Canopy (${wallProfLabel}, ${formatAccUnit(gateCanopyLenM)} cover w/ margins) - ${crimpColLabel}`,
+                formatAccUnit(gateArcLen),
+                gateCrimpPcs,
+                gateCrimpPiecePrice
+              )
+            );
+          }
+          if (winCrimpPcs > 0) {
+            const winCrimpPiecePrice = Math.round(wallEffWidth * winCanopyDimsBom.developedSheetLen * wallUnitCost * 1.35);
+            accRows.push(
+              override(
+                "windowProfileCanopy",
+                `Window Profile Canopy (${wallProfLabel}, ${effWindowCount} × ${formatAccUnit(singleWinCanopyLenM)} w/ margins) - ${crimpColLabel}`,
+                formatAccUnit(winCanopyDimsBom.developedSheetLen),
+                winCrimpPcs,
+                winCrimpPiecePrice
+              )
+            );
+          }
+        } else {
+          const seg = calcAcc([{len: specs.width, runs: 2}], 500);
+          accRows.push(override("crimpedSheets", `Crimped Sheets (${wallProfLabel}) - ${crimpColLabel}`, formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
+        }
     }
     
     const validAccRows = accRows.filter(Boolean);
@@ -10688,12 +20532,15 @@ export default function App() {
     if (specs.hasSDScrews !== false && specs.hasRoof !== false) hardwareRows.push(override("sdScrewsRoof", "SD Screws (Roof)", "pcs", calculateSDScrews(specs, 'roof'), 3.5));
     if (specs.hasSDScrews !== false && specs.hasWalls !== false) hardwareRows.push(override("sdScrewsWall", "SD Screws (Wall)", "pcs", calculateSDScrews(specs, 'wall'), 3.5));
     if (specs.hasFlanges !== false && (specs.hasRoof !== false || specs.hasWalls !== false)) {
-        const seg = calcAcc([{len: specs.width, runs: 2}, {len: specs.length, runs: 2}], 150);
+        const flangeRuns = irregularBomData && irregularBomData.bottomTrimRuns.length > 0
+          ? irregularBomData.bottomTrimRuns
+          : [{len: specs.width, runs: 2}, {len: specs.length, runs: 2}];
+        const seg = calcAcc(flangeRuns, 150);
         hardwareRows.push(override("flanges", "Flanges", formatAccUnit(seg.cutLength), seg.count, seg.piecePrice));
     }
     if (specs.hasPVCCaps !== false && (specs.hasRoof !== false || specs.hasWalls !== false)) {
         Object.entries(pvcCapsTally).forEach(([color, count], index) => {
-            const colorName = STANDARD_COLORS.find(c => c.hex === color)?.name || color;
+            const colorName = getColorDisplayName(color);
             hardwareRows.push(override(`pvcCaps_${index}`, `PVC Caps (${colorName})`, "pcs", count, 0.5));
         });
     }
@@ -10792,14 +20639,14 @@ export default function App() {
     }
     
     return { sections, totalCost };
-  }, [specs, dimensionUnit, primaryTons, secondaryTons, accessories, totalPurlins, totalGirts, primaryUnitCost, secondaryUnitCost, roofAreaNum, wallAreaNum, roofUnitCost, wallUnitCost, columnLinearMeasurement, rafterLinearMeasurement, hardwareUnitCostPerKg]);
+  }, [specs, panelColors, dimensionUnit, primaryTons, secondaryTons, accessories, totalPurlins, totalGirts, primaryUnitCost, secondaryUnitCost, roofAreaNum, wallAreaNum, roofUnitCost, wallUnitCost, columnLinearMeasurement, rafterLinearMeasurement, hardwareUnitCostPerKg, itemizedRoofColorData, itemizedBottomWallBuckets, itemizedEndwallBuckets, itemizedSidewallBuckets, gateCladdingStats, louverCladdingStats, windowCladdingStats, pvcCapsTally, irregularBomData]);
 
   const handleExportMaterialsPDF = () => {
     const doc = new jsPDF();
     doc.setFontSize(16);
     doc.text(`Material Details & Bill of Materials`, 14, 20);
     doc.setFontSize(10);
-    doc.text(`Dimensions: ${specs.width}m x ${specs.length}m, H: ${specs.eaveHeight}m PEB`, 14, 28);
+    doc.text(`Dimensions: ${specs.width}m x ${specs.length}m, H: ${specs.eaveHeight}m PEB${irregularBomData ? ` (${irregularBomData.label})` : ''}`, 14, 28);
     
     let currentY = 35;
 
@@ -10893,6 +20740,17 @@ export default function App() {
           <span className="hidden sm:inline">Project: <span className="text-white">{projectName || 'Unnamed Project'}</span></span>
           <span className="hidden sm:inline w-px h-4 bg-slate-700"></span>
           
+          {/* Plot Layout & Draw Site Boundary Trigger */}
+          <button
+            type="button"
+            onClick={() => setShowPlotLayoutModal(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs rounded-lg font-bold transition-colors shadow-sm"
+            title="Layout rectangular construction plot with setbacks or draw custom site boundary"
+          >
+            <PenTool className="w-3.5 h-3.5" />
+            Plot Layout / Draw
+          </button>
+
           {/* Firebase Cloud Action Controls */}
           <button
             onClick={handleSaveProjectToCloud}
@@ -11230,6 +21088,43 @@ export default function App() {
                       />
                     </div>
                   </div>
+                  <div className="flex flex-col gap-2.5 p-3.5 rounded-xl bg-slate-900 text-white border border-slate-800">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5">
+                        <div className="p-2 rounded-lg bg-amber-500/20 text-amber-400 shrink-0">
+                          <DraftingCompass className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <div className="text-xs font-bold tracking-wide text-white">Construction Plot Layout &amp; Drawing Studio</div>
+                          <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                            Upload site drawings, trace plot boundaries &amp; setbacks, or configure irregular shed shapes (Tapered, Chamfered, L-Shaped, or Plot-Matched).
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowPlotLayoutModal(true)}
+                        className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors shadow-sm whitespace-nowrap"
+                      >
+                        <PenTool className="w-3.5 h-3.5" />
+                        Open Plot Planner
+                      </button>
+                    </div>
+                    {specs.irregularBoundary?.enabled && (
+                      <div className="pt-2.5 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="text-amber-300 font-medium">
+                          Active Irregular Shed: <strong className="text-white">{specs.irregularBoundary.label}</strong> ({Math.round(specs.irregularBoundary.areaM2)} m² footprint)
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSpecs((prev) => ({ ...prev, irregularBoundary: undefined }))}
+                          className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold transition-colors whitespace-nowrap"
+                        >
+                          Reset to Rectangular
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row gap-4">
                      <label className="flex items-center gap-2 cursor-pointer border rounded-lg p-3 bg-slate-50 flex-1 hover:border-blue-300">
                         <input type="checkbox" checked={specs.highWindVelocity} onChange={(e) => setSpecs({...specs, highWindVelocity: e.target.checked})} className="w-4 h-4 text-blue-600 rounded border-slate-300" />
@@ -11307,9 +21202,6 @@ export default function App() {
                          } else if (specs.roofType === 'Curved') {
                            specificTrussType = 'Bowstring / Bow-chord Truss';
                            specificTrussDesc = 'Curved top chord matches bending moment profiles, eliminating high stress points. Visually elegant and superior for architectural open spans.';
-                         } else if (specs.roofType === 'Multi-Sloped Hut') {
-                           specificTrussType = 'Gambrel / Cambered Truss';
-                           specificTrussDesc = 'Multi-pitch design offering high interior clearance and vertical headroom. Ideal for agricultural barns and custom storage silos.';
                          }
 
                          const isOptimalSelected = specs.frameType === recommendedFrame || (recommendedFrame === 'Truss' && specs.frameType === 'Truss');
@@ -11449,7 +21341,6 @@ export default function App() {
                           <select className="p-2 border border-slate-300 rounded focus:ring-2 focus:ring-blue-500 focus:outline-none" value={specs.roofType} onChange={(e) => setSpecs({...specs, roofType: e.target.value as any})}>
                             <option value="Single Slope">Single Slope</option>
                             <option value="Hut-shaped">Hut-shaped (Gable)</option>
-                            <option value="Multi-Sloped Hut">Multi-Sloped (Monitor/Dropped)</option>
                             <option value="Curved">Curved Pitch</option>
                           </select>
                         </div>
@@ -11472,10 +21363,6 @@ export default function App() {
                             recommendedSlope = 10;
                             title = 'Curved Arch Pitch Advisor';
                             explanation = 'For curved profiles, a 10% rise-to-span ratio creates an aerodynamically stable arch. This minimizes drag forces under high wind conditions while ensuring smooth runoff of debris and rainwater.';
-                          } else if (specs.roofType === 'Multi-Sloped Hut') {
-                            recommendedSlope = 10;
-                            title = 'Monitor Multi-Pitch Advisor';
-                            explanation = 'Multi-sloped monitor configurations are best suited to a baseline 10% slope. This creates a clean structural drop at the center monitor line, optimizing natural ridge-level ventilation and daylight penetration.';
                           } else { // Hut-shaped / Gable
                             if (specs.snowLoad) {
                               recommendedSlope = 15;
@@ -11556,28 +21443,59 @@ export default function App() {
                         </div>
                         
                         <div className="pt-2 border-t border-slate-100 flex flex-col gap-3">
-                           <label className="text-xs font-semibold text-slate-800 uppercase tracking-wider">Primary Color</label>
-                           <div className="flex gap-2 flex-wrap items-center">
+                           <div className="flex items-center justify-between gap-2">
+                             <label className="text-xs font-semibold text-slate-800 uppercase tracking-wider">Primary Color</label>
+                             <button
+                               type="button"
+                               onClick={() => setColorLocked((prev) => !prev)}
+                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors ${
+                                 colorLocked
+                                   ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                                   : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                               }`}
+                               title={colorLocked ? 'Unlock color modifications' : 'Lock color modifications'}
+                             >
+                               {colorLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                               {colorLocked ? 'Colors Locked' : 'Lock Colors'}
+                             </button>
+                           </div>
+                           <div className={`flex gap-2 flex-wrap items-center ${colorLocked ? 'opacity-60' : ''}`}>
                              {STANDARD_COLORS.map(c => (
-                               <button key={c.hex} className={`w-7 h-7 rounded-full border transition-transform ${specs.roofColor === c.hex ? 'border-slate-900 scale-125 shadow-md' : 'border-slate-300 shadow-sm hover:scale-110'}`} style={{ backgroundColor: c.hex }} onClick={() => setSpecs({...specs, roofColor: c.hex})} title={c.name} />
+                               <button
+                                 key={c.hex}
+                                 type="button"
+                                 disabled={colorLocked}
+                                 className={`w-7 h-7 rounded-full border transition-transform ${colorLocked ? 'cursor-not-allowed' : ''} ${specs.roofColor === c.hex ? 'border-slate-900 scale-125 shadow-md' : 'border-slate-300 shadow-sm hover:scale-110'}`}
+                                 style={{ backgroundColor: c.hex }}
+                                 onClick={() => { if (!colorLocked) setSpecs({...specs, roofColor: c.hex}); }}
+                                 title={colorLocked ? `${c.name} (Locked)` : c.name}
+                               />
                              ))}
-                             <RALInput value={specs.roofColor || '#0089b6'} onChange={(v) => setSpecs({...specs, roofColor: v})} />
+                             <RALInput disabled={colorLocked} value={specs.roofColor || '#0089b6'} onChange={(v) => { if (!colorLocked) setSpecs({...specs, roofColor: v}); }} />
                            </div>
                         </div>
 
                         <div className="pt-2">
                            <label className="flex items-center gap-2 cursor-pointer pb-2">
-                             <input type="checkbox" className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500" checked={specs.alternateRoofColors} onChange={(e) => setSpecs({...specs, alternateRoofColors: e.target.checked})} />
+                             <input type="checkbox" disabled={colorLocked} className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500 disabled:opacity-50" checked={specs.alternateRoofColors} onChange={(e) => { if (!colorLocked) setSpecs({...specs, alternateRoofColors: e.target.checked}); }} />
                              <span className="text-sm font-medium text-slate-700">Enable Alternate Sheet Colors</span>
                            </label>
                            {specs.alternateRoofColors && (
                              <div className="flex flex-col gap-2 p-3 bg-slate-50 rounded-lg border border-slate-200">
                                <label className="text-xs font-semibold text-slate-800 uppercase tracking-wider">Alternate Color</label>
-                               <div className="flex gap-2 flex-wrap items-center">
+                               <div className={`flex gap-2 flex-wrap items-center ${colorLocked ? 'opacity-60' : ''}`}>
                                  {STANDARD_COLORS.map(c => (
-                                   <button key={`alt-roof-${c.hex}`} className={`w-6 h-6 rounded-full border ${specs.alternateRoofColor === c.hex ? 'border-slate-900 scale-125' : 'border-slate-300'}`} style={{ backgroundColor: c.hex }} onClick={() => setSpecs({...specs, alternateRoofColor: c.hex})} />
+                                   <button
+                                     key={`alt-roof-${c.hex}`}
+                                     type="button"
+                                     disabled={colorLocked}
+                                     className={`w-6 h-6 rounded-full border ${colorLocked ? 'cursor-not-allowed' : ''} ${specs.alternateRoofColor === c.hex ? 'border-slate-900 scale-125' : 'border-slate-300'}`}
+                                     style={{ backgroundColor: c.hex }}
+                                     onClick={() => { if (!colorLocked) setSpecs({...specs, alternateRoofColor: c.hex}); }}
+                                     title={colorLocked ? `${c.name} (Locked)` : c.name}
+                                   />
                                  ))}
-                                 <RALInput value={specs.alternateRoofColor || '#d3d3d3'} onChange={(v) => setSpecs({...specs, alternateRoofColor: v})} />
+                                 <RALInput disabled={colorLocked} value={specs.alternateRoofColor || '#d3d3d3'} onChange={(v) => { if (!colorLocked) setSpecs({...specs, alternateRoofColor: v}); }} />
                                </div>
                                <div className="flex gap-2 items-center mt-2 flex-wrap">
                                  <label className="text-xs font-semibold text-slate-600">Pattern</label>
@@ -12019,45 +21937,65 @@ export default function App() {
                         </div>
                         
                         <div className="pt-2 border-t border-slate-100 flex flex-col gap-3">
-                           <label className="text-xs font-semibold text-slate-800 uppercase tracking-wider">Primary Color</label>
-                           <div className="flex gap-2 flex-wrap items-center">
+                           <div className="flex items-center justify-between gap-2">
+                             <label className="text-xs font-semibold text-slate-800 uppercase tracking-wider">Primary Color</label>
+                             <button
+                               type="button"
+                               onClick={() => setColorLocked((prev) => !prev)}
+                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors ${
+                                 colorLocked
+                                   ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                                   : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                               }`}
+                               title={colorLocked ? 'Unlock color modifications' : 'Lock color modifications'}
+                             >
+                               {colorLocked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                               {colorLocked ? 'Colors Locked' : 'Lock Colors'}
+                             </button>
+                           </div>
+                           <div className={`flex gap-2 flex-wrap items-center ${colorLocked ? 'opacity-60' : ''}`}>
                              {STANDARD_COLORS.map(c => (
                                <button 
-                                 key={c.hex} 
-                                 className={`w-7 h-7 rounded-full border transition-transform ${specs.wallColor === c.hex ? 'border-slate-900 scale-125 shadow-md' : 'border-slate-300 shadow-sm'}`} 
+                                 key={c.hex}
+                                 type="button"
+                                 disabled={colorLocked}
+                                 className={`w-7 h-7 rounded-full border transition-transform ${colorLocked ? 'cursor-not-allowed' : ''} ${specs.wallColor === c.hex ? 'border-slate-900 scale-125 shadow-md' : 'border-slate-300 shadow-sm'}`} 
                                  style={{ backgroundColor: c.hex }} 
-                                 onClick={() => setSpecs({ ...specs, wallColor: c.hex })}
-                                 title={c.name} 
+                                 onClick={() => { if (!colorLocked) setSpecs({ ...specs, wallColor: c.hex }); }}
+                                 title={colorLocked ? `${c.name} (Locked)` : c.name} 
                                />
                              ))}
-                             <RALInput value={specs.wallColor || '#d3d3d3'} onChange={(v) => setSpecs({ ...specs, wallColor: v })} />
+                             <RALInput disabled={colorLocked} value={specs.wallColor || '#d3d3d3'} onChange={(v) => { if (!colorLocked) setSpecs({ ...specs, wallColor: v }); }} />
                            </div>
                         </div>
 
                         <div className="pt-2">
                            <label className="flex items-center gap-2 cursor-pointer pb-2">
                              <input 
-                               type="checkbox" 
-                               className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500" 
+                               type="checkbox"
+                               disabled={colorLocked}
+                               className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500 disabled:opacity-50" 
                                checked={specs.alternateWallColors} 
-                               onChange={(e) => setSpecs({ ...specs, alternateWallColors: e.target.checked })}
+                               onChange={(e) => { if (!colorLocked) setSpecs({ ...specs, alternateWallColors: e.target.checked }); }}
                              />
                              <span className="text-sm font-medium text-slate-700">Enable Alternate Sheet Colors</span>
                            </label>
                            {specs.alternateWallColors && (
                              <div className="flex flex-col gap-2 p-3 bg-slate-50 rounded-lg border border-slate-200">
                                <label className="text-xs font-semibold text-slate-800 uppercase tracking-wider">Alternate Color</label>
-                               <div className="flex gap-2 flex-wrap items-center">
+                               <div className={`flex gap-2 flex-wrap items-center ${colorLocked ? 'opacity-60' : ''}`}>
                                  {STANDARD_COLORS.map(c => (
                                    <button 
-                                     key={`alt-wall-${c.hex}`} 
-                                     className={`w-6 h-6 rounded-full border ${specs.alternateWallColor === c.hex ? 'border-slate-900 scale-125' : 'border-slate-300'}`} 
+                                     key={`alt-wall-${c.hex}`}
+                                     type="button"
+                                     disabled={colorLocked}
+                                     className={`w-6 h-6 rounded-full border ${colorLocked ? 'cursor-not-allowed' : ''} ${specs.alternateWallColor === c.hex ? 'border-slate-900 scale-125' : 'border-slate-300'}`} 
                                      style={{ backgroundColor: c.hex }} 
-                                     onClick={() => setSpecs({ ...specs, alternateWallColor: c.hex })}
-                                     title={c.name}
+                                     onClick={() => { if (!colorLocked) setSpecs({ ...specs, alternateWallColor: c.hex }); }}
+                                     title={colorLocked ? `${c.name} (Locked)` : c.name}
                                    />
                                  ))}
-                                 <RALInput value={specs.alternateWallColor || '#d3d3d3'} onChange={(v) => setSpecs({ ...specs, alternateWallColor: v })} />
+                                 <RALInput disabled={colorLocked} value={specs.alternateWallColor || '#d3d3d3'} onChange={(v) => { if (!colorLocked) setSpecs({ ...specs, alternateWallColor: v }); }} />
                                </div>
                                <div className="flex gap-2 items-center mt-2 flex-wrap">
                                  <label className="text-xs font-semibold text-slate-600">Pattern</label>
@@ -12120,79 +22058,122 @@ export default function App() {
                      { k: 'hasInsulation', lbl: 'Bubble Insulation' },
                      { k: 'hasPolySheets', lbl: 'Polycarbonate Sheets' },
                      { k: 'hasFlanges', lbl: 'Flanges' },
-                     { k: 'hasProfileGate', lbl: 'Profile Gate', selectKey: 'profileGatePosition', selectOptions: ['Front', 'Back', 'Left', 'Right'] },
-                     { k: 'hasWindows', lbl: 'Windows', selectKey: 'windowsPosition', selectOptions: ['Front', 'Back', 'Left', 'Right', 'Left & Right', 'Front & Back', 'All Sides'] },
-                     { k: 'hasCrimpedSheets', lbl: 'Crimped Sheets', colorKey: 'crimpedSheetsColor' }
-                   ].filter(opt => !(specs.roofType === 'Single Slope' && opt.k === 'hasRidgeCap')).map(opt => (
-                     <div key={opt.k} className="flex flex-col gap-1 border border-slate-200 rounded p-2 hover:bg-slate-50 transition-colors">
-                       <label className="flex items-center gap-2 cursor-pointer">
-                          <input type="checkbox" checked={(specs as any)[opt.k] !== false} onChange={(e) => setSpecs({...specs, [opt.k]: e.target.checked})} className="w-4 h-4 text-blue-600 rounded border-slate-300" />
-                          <span className="text-sm font-medium text-slate-700">{opt.lbl}</span>
-                       </label>
-                       {(specs as any)[opt.k] !== false && (opt as any).colorKey && (
-                         <div className="flex items-center gap-2 pl-6 pt-1">
-                           <span className="text-xs text-slate-500 font-medium">Color:</span>
-                           <RALInput value={(specs as any)[(opt as any).colorKey] || '#0089b6'} onChange={(v) => setSpecs({...specs, [(opt as any).colorKey]: v})} />
-                         </div>
-                       )}
-                       {(specs as any)[opt.k] !== false && (opt as any).selectKey && (
-                         <div className="flex items-center gap-2 pl-6 pt-1">
-                           <span className="text-xs text-slate-500 font-medium">Position:</span>
-                           <select 
-                             className="text-sm bg-white border border-slate-200 rounded p-1 outline-none text-slate-700" 
-                             value={(specs as any)[(opt as any).selectKey] || 'Front'} 
-                             onChange={(e) => setSpecs({...specs, [(opt as any).selectKey]: e.target.value})}
-                           >
-                             {(opt as any).selectOptions.map((so: string) => (
-                               <option key={so} value={so}>{so}</option>
-                             ))}
-                           </select>
-                         </div>
-                       )}
-                       {opt.k === 'hasTurboVents' && specs.hasTurboVents !== false && (
-                         <div className="flex flex-col gap-2 pl-6 pt-2 border-t border-slate-100 mt-2">
-                           <div className="flex items-center justify-between gap-2 flex-wrap">
-                             <span className="text-xs font-semibold text-slate-700">Vent Sheet Length Mode:</span>
-                             <div className="inline-flex rounded-lg p-0.5 bg-slate-100 border border-slate-200 text-xs">
-                               <button
-                                 type="button"
-                                 onClick={() => setSpecs({ ...specs, turboVentSheetLengthMode: 'calculated' })}
-                                 className={`px-2 py-0.5 rounded-md font-medium transition-all ${(!specs.turboVentSheetLengthMode || specs.turboVentSheetLengthMode === 'calculated') ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-                               >
-                                 Auto ({autoTurboVentLenFt} ft)
-                               </button>
-                               <button
-                                 type="button"
-                                 onClick={() => setSpecs({ ...specs, turboVentSheetLengthMode: 'custom', turboVentSheetLengthFt: specs.turboVentSheetLengthFt || autoTurboVentLenFt })}
-                                 className={`px-2 py-0.5 rounded-md font-medium transition-all ${specs.turboVentSheetLengthMode === 'custom' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-                               >
-                                 Custom
-                               </button>
-                             </div>
-                           </div>
+                      { k: 'hasProfileGate', lbl: 'Rolling Shutter', selectKey: 'profileGatePosition', selectOptions: ['Front', 'Back', 'Left', 'Right'] },
+                      { k: 'hasWindows', lbl: 'Windows', selectKey: 'windowsPosition', selectOptions: ['Front', 'Back', 'Left', 'Right', 'Left & Right', 'Front & Back', 'All Sides'] },
+                      { k: 'hasCrimpedSheets', lbl: 'Crimped Sheets', colorKey: 'crimpedSheetsColor' }
+                    ].filter(opt => !(specs.roofType === 'Single Slope' && opt.k === 'hasRidgeCap')).map(opt => (
+                      <div key={opt.k} className="flex flex-col gap-1 border border-slate-200 rounded p-2 hover:bg-slate-50 transition-colors">
+                        <label className="flex items-center gap-2 cursor-pointer">
+                           <input type="checkbox" checked={(specs as any)[opt.k] !== false} onChange={(e) => setSpecs({...specs, [opt.k]: e.target.checked})} className="w-4 h-4 text-blue-600 rounded border-slate-300" />
+                           <span className="text-sm font-medium text-slate-700">{opt.lbl}</span>
+                        </label>
+                        {(specs as any)[opt.k] !== false && (opt as any).colorKey && (
+                          <div className="flex items-center gap-2 pl-6 pt-1">
+                            <span className="text-xs text-slate-500 font-medium">Color:</span>
+                            <RALInput disabled={colorLocked} value={(specs as any)[(opt as any).colorKey] || '#0089b6'} onChange={(v) => { if (!colorLocked) setSpecs({...specs, [(opt as any).colorKey]: v}); }} />
+                          </div>
+                        )}
+                        {(specs as any)[opt.k] !== false && (opt as any).selectKey && (
+                          <div className="flex items-center gap-2 pl-6 pt-1">
+                            <span className="text-xs text-slate-500 font-medium">Position:</span>
+                            <select 
+                              className="text-sm bg-white border border-slate-200 rounded p-1 outline-none text-slate-700" 
+                              value={(specs as any)[(opt as any).selectKey] || 'Front'} 
+                              onChange={(e) => setSpecs({...specs, [(opt as any).selectKey]: e.target.value})}
+                            >
+                              {(opt as any).selectOptions.map((so: string) => (
+                                <option key={so} value={so}>{so}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                        {opt.k === 'hasProfileGate' && specs.hasProfileGate !== false && rollingShutterLayout && (
+                          <div className="flex flex-col gap-2 pl-6 pt-2 border-t border-slate-100 mt-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="text-xs font-semibold text-slate-700">Gate Sheet Length Mode:</span>
+                              <div className="inline-flex rounded-lg p-0.5 bg-slate-100 border border-slate-200 text-xs">
+                                <button
+                                  type="button"
+                                  onClick={() => setSpecs({ ...specs, gateSheetLengthMode: 'calculated' })}
+                                  className={`px-2 py-0.5 rounded-md font-medium transition-all ${(!specs.gateSheetLengthMode || specs.gateSheetLengthMode === 'calculated') ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+                                >
+                                  Auto ({gateCladdingStats.autoLenFt} ft)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSpecs({ ...specs, gateSheetLengthMode: 'custom', gateSheetLengthFt: specs.gateSheetLengthFt || gateCladdingStats.autoLenFt })}
+                                  className={`px-2 py-0.5 rounded-md font-medium transition-all ${specs.gateSheetLengthMode === 'custom' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+                                >
+                                  Custom
+                                </button>
+                              </div>
+                            </div>
 
-                           {specs.turboVentSheetLengthMode === 'custom' ? (
-                             <div className="flex items-center gap-2 mt-1">
-                               <span className="text-xs text-slate-500 font-medium">Specify Cut Length:</span>
-                               <input
-                                 type="number"
-                                 step="0.1"
-                                 min="1"
-                                 max="30"
-                                 className="w-20 text-xs p-1 border border-slate-300 rounded bg-white text-slate-800 font-medium"
-                                 value={specs.turboVentSheetLengthFt || autoTurboVentLenFt}
-                                 onChange={(e) => setSpecs({ ...specs, turboVentSheetLengthFt: Math.max(1, parseFloat(e.target.value) || autoTurboVentLenFt) })}
-                               />
-                               <span className="text-xs text-slate-600 font-medium">ft</span>
-                             </div>
-                           ) : (
-                             <span className="text-[10px] text-slate-500 leading-snug">
-                               Automatically calculated: <strong className="text-blue-900 font-semibold">{autoTurboVentLenFt} ft ({autoTurboVentLenMeters.toFixed(2)} m)</strong> based on roof slope ({dimensionUnit === 'ft' ? (actualRoofSheetLength * 3.28084).toFixed(1) + ' ft' : actualRoofSheetLength.toFixed(1) + ' m'}) and purlin span.
-                             </span>
-                           )}
-                         </div>
-                       )}
-                     </div>
+                            {specs.gateSheetLengthMode === 'custom' ? (
+                              <div className="flex items-center gap-2 mt-1">
+                                <span className="text-xs text-slate-500 font-medium">Specify Cut Length:</span>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="1"
+                                  max="30"
+                                  className="w-20 text-xs p-1 border border-slate-300 rounded bg-white text-slate-800 font-medium"
+                                  value={specs.gateSheetLengthFt || gateCladdingStats.autoLenFt}
+                                  onChange={(e) => setSpecs({ ...specs, gateSheetLengthFt: Math.max(1, parseFloat(e.target.value) || gateCladdingStats.autoLenFt) })}
+                                />
+                                <span className="text-xs text-slate-600 font-medium">ft</span>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-slate-500 leading-snug">
+                                Automatically calculated: <strong className="text-blue-900 font-semibold">{gateCladdingStats.autoLenFt} ft ({gateCladdingStats.autoLenMeters.toFixed(2)} m)</strong> across {gateCladdingStats.pcs} top cladding sheets above the {dimensionUnit === 'ft' ? `${(rollingShutterLayout.gateWidth * 3.28084).toFixed(1)}ft × ${(rollingShutterLayout.gateHeight * 3.28084).toFixed(1)}ft` : `${rollingShutterLayout.gateWidth.toFixed(2)}m × ${rollingShutterLayout.gateHeight.toFixed(2)}m`} rolling shutter.
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {opt.k === 'hasTurboVents' && specs.hasTurboVents !== false && (
+                          <div className="flex flex-col gap-2 pl-6 pt-2 border-t border-slate-100 mt-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="text-xs font-semibold text-slate-700">Vent Sheet Length Mode:</span>
+                              <div className="inline-flex rounded-lg p-0.5 bg-slate-100 border border-slate-200 text-xs">
+                                <button
+                                  type="button"
+                                  onClick={() => setSpecs({ ...specs, turboVentSheetLengthMode: 'calculated' })}
+                                  className={`px-2 py-0.5 rounded-md font-medium transition-all ${(!specs.turboVentSheetLengthMode || specs.turboVentSheetLengthMode === 'calculated') ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+                                >
+                                  Auto ({autoTurboVentLenFt} ft)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSpecs({ ...specs, turboVentSheetLengthMode: 'custom', turboVentSheetLengthFt: specs.turboVentSheetLengthFt || autoTurboVentLenFt })}
+                                  className={`px-2 py-0.5 rounded-md font-medium transition-all ${specs.turboVentSheetLengthMode === 'custom' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+                                >
+                                  Custom
+                                </button>
+                              </div>
+                            </div>
+
+                            {specs.turboVentSheetLengthMode === 'custom' ? (
+                              <div className="flex items-center gap-2 mt-1">
+                                <span className="text-xs text-slate-500 font-medium">Specify Cut Length:</span>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="1"
+                                  max="30"
+                                  className="w-20 text-xs p-1 border border-slate-300 rounded bg-white text-slate-800 font-medium"
+                                  value={specs.turboVentSheetLengthFt || autoTurboVentLenFt}
+                                  onChange={(e) => setSpecs({ ...specs, turboVentSheetLengthFt: Math.max(1, parseFloat(e.target.value) || autoTurboVentLenFt) })}
+                                />
+                                <span className="text-xs text-slate-600 font-medium">ft</span>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-slate-500 leading-snug">
+                                Automatically calculated: <strong className="text-blue-900 font-semibold">{autoTurboVentLenFt} ft ({autoTurboVentLenMeters.toFixed(2)} m)</strong> based on roof slope ({dimensionUnit === 'ft' ? (actualRoofSheetLength * 3.28084).toFixed(1) + ' ft' : actualRoofSheetLength.toFixed(1) + ' m'}) and purlin span.
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
                    ))}
                 </div>
               </div>
@@ -12220,7 +22201,7 @@ export default function App() {
                        {(specs as any)[opt.k] !== false && (opt as any).colorKey && (
                          <div className="flex items-center gap-2 pl-6 pt-1">
                            <span className="text-xs text-slate-500 font-medium">Color:</span>
-                           <RALInput value={(specs as any)[(opt as any).colorKey] || '#0089b6'} onChange={(v) => setSpecs({...specs, [(opt as any).colorKey]: v})} />
+                           <RALInput disabled={colorLocked} value={(specs as any)[(opt as any).colorKey] || '#0089b6'} onChange={(v) => { if (!colorLocked) setSpecs({...specs, [(opt as any).colorKey]: v}); }} />
                          </div>
                        )}
                      </div>
@@ -12388,19 +22369,40 @@ export default function App() {
               </div>
               <div className="relative">
                 {(visualizerTab === '3d-model' || visualizerTab === '3d-frame') && (
-                  <Building3DVisualizer specs={specs} dimensionUnit={dimensionUnit} panelColors={panelColors} setPanelColors={setPanelColors} framingOnly={visualizerTab === '3d-frame'} weatherType={weatherType} />
+                  <Building3DVisualizer
+                    specs={specs}
+                    setSpecs={setSpecs}
+                    dimensionUnit={dimensionUnit}
+                    panelColors={panelColors}
+                    setPanelColors={setPanelColors}
+                    framingOnly={visualizerTab === '3d-frame'}
+                    weatherType={weatherType}
+                    colorLocked={colorLocked}
+                    setColorLocked={setColorLocked}
+                    selectedProduct={selectedProduct}
+                    setSelectedProduct={setSelectedProduct}
+                    buildOverviewSpecs={buildOverviewSpecs}
+                  />
                 )}
-                {visualizerTab === 'front-elevation' && (
-                  <BuildingVisualizer specs={specs} dimensionUnit={dimensionUnit} view="front" />
-                )}
-                {visualizerTab === 'side-elevation' && (
-                  <BuildingVisualizer specs={specs} dimensionUnit={dimensionUnit} view="side" />
-                )}
-                {visualizerTab === 'top-plan' && (
-                  <BuildingVisualizer specs={specs} dimensionUnit={dimensionUnit} view="top" />
-                )}
-                {visualizerTab === 'truss-view' && (
-                  <BuildingVisualizer specs={specs} dimensionUnit={dimensionUnit} view="truss" />
+                {visualizerTab !== '3d-model' && visualizerTab !== '3d-frame' && (
+                  <div
+                    className="cursor-pointer"
+                    onClick={() => setSelectedProduct(buildOverviewSpecs())}
+                    title="Click anywhere to view product specifications & color controls"
+                  >
+                    {visualizerTab === 'front-elevation' && (
+                      <BuildingVisualizer specs={specs} dimensionUnit={dimensionUnit} view="front" />
+                    )}
+                    {visualizerTab === 'side-elevation' && (
+                      <BuildingVisualizer specs={specs} dimensionUnit={dimensionUnit} view="side" />
+                    )}
+                    {visualizerTab === 'top-plan' && (
+                      <BuildingVisualizer specs={specs} dimensionUnit={dimensionUnit} view="top" />
+                    )}
+                    {visualizerTab === 'truss-view' && (
+                      <BuildingVisualizer specs={specs} dimensionUnit={dimensionUnit} view="truss" />
+                    )}
+                  </div>
                 )}
               </div>
               <div className="border-t border-slate-200 bg-slate-50/70 p-4">
@@ -13513,6 +23515,26 @@ export default function App() {
         );
       })()}
 
+      {/* Construction Plot Layout & Drawing Planner Modal */}
+      <PlotLayoutPlanner
+        isOpen={showPlotLayoutModal}
+        onClose={() => setShowPlotLayoutModal(false)}
+        shedWidthM={specs.width}
+        shedLengthM={specs.length}
+        eaveHeightM={specs.eaveHeight}
+        dimensionUnit={dimensionUnit}
+        irregularBoundary={specs.irregularBoundary}
+        onApplyDimensions={(newWidthM, newLengthM, newIrregularBoundary) => {
+          setSpecs((prev) => ({
+            ...prev,
+            width: Number(newWidthM.toFixed(2)),
+            length: Number(newLengthM.toFixed(2)),
+            irregularBoundary: newIrregularBoundary?.enabled ? newIrregularBoundary : undefined,
+          }));
+          setShowPlotLayoutModal(false);
+        }}
+      />
+
       {/* Saved Projects Modal (Firebase Firestore) */}
       {showSavedProjectsModal && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 sm:p-6 animate-in fade-in duration-200">
@@ -13601,24 +23623,34 @@ export default function App() {
         setVisualizerTab={setVisualizerTab}
         projectNotes={projectNotes}
         setProjectNotes={setProjectNotes}
+        autoHidden={floatingChatAutoHidden}
+        hiddenCompletely={hideFloatingChatCompletely}
+        onOpenChange={setFloatingChatOpen}
+        onHoverChange={setFloatingChatHover}
       />
 
-      {/* Floating WhatsApp Button */}
-      <a
-        href="https://wa.me/916232101154"
-        target="_blank"
-        rel="noopener noreferrer"
-        className="fixed bottom-6 right-6 bg-[#25D366] hover:bg-[#128C7E] text-white shadow-xl shadow-[#25D366]/30 px-5 py-3 rounded-full font-semibold flex items-center gap-2 transition-transform hover:scale-105 z-50 hover:-translate-y-1"
-      >
-        <svg 
-          xmlns="http://www.w3.org/2000/svg" 
-          viewBox="0 0 24 24" 
-          className="w-6 h-6 fill-current"
-        >
-          <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413" />
-        </svg>
-        Chat with us
-      </a>
+      {/* Auto-Hiding Floating WhatsApp Chat Bubble */}
+      <AutoHideWhatsAppBubble
+        autoHidden={floatingChatAutoHidden}
+        hiddenCompletely={hideFloatingChatCompletely}
+        onReveal={() => revealFloatingChatBubbles(4500)}
+        onHoverChange={setFloatingChatHover}
+      />
+
+      {/* Global Click-Anywhere Product Specifications & Color Inspector */}
+      {selectedProduct && !document.fullscreenElement && (
+        <ProductSpecsInspectorPanel
+          fixed
+          selectedProduct={selectedProduct}
+          specs={specs}
+          setSpecs={setSpecs}
+          panelColors={panelColors}
+          setPanelColors={setPanelColors}
+          colorLocked={colorLocked}
+          setColorLocked={setColorLocked}
+          onClose={() => setSelectedProduct(null)}
+        />
+      )}
     </div>
   );
 }

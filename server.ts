@@ -66,7 +66,7 @@ Extract the key building specifications and map them to the following JSON schem
   "length": number,
   "eaveHeight": number,
   "roofSlope": number, // Calculate: rise over run as a percentage. E.g. if Centre Height (Ridge) is 16 ft and Eave Height is 10 ft, and Width is 48 ft, the slope rising over half-width (24 ft) is (16 - 10)/24 = 25%.
-  "roofType": "Single Slope" | "Hut-shaped" | "Multi-Sloped Hut" | "Curved", // Use "Hut-shaped" for standard dual-slope/gable roof, which is extremely common.
+  "roofType": "Single Slope" | "Hut-shaped" | "Curved", // Use "Hut-shaped" for standard dual-slope/gable roof, which is extremely common.
   "hasWalls": boolean, // set to false if "no side sheet" or "no side walls" is explicitly stated or shown, true otherwise
   "hasRoof": boolean,
   "hasPrimarySteel": boolean, // true if columns/rafters are present
@@ -264,7 +264,7 @@ Analyze the user's message and determine:
 1. What updates (if any) they want to make to the project settings.
    - Specs update (partial ProjectSpecs object). Support fields like:
      * width, length, eaveHeight, roofSlope (numbers)
-     * roofType ('Single Slope', 'Hut-shaped', 'Multi-Sloped Hut', 'Curved')
+     * roofType ('Single Slope', 'Hut-shaped', 'Curved')
      * roofProfile, wallProfile ('7v Profile', '6v Profile', 'Standard')
      * frameType ('Clear Span', 'Multi Span')
      * roofColor, wallColor (hex color codes like '#ff0000', or standard CSS colors like '#0089b6')
@@ -515,7 +515,10 @@ Only return JSON. Do not wrap in markdown \`\`\`json blocks. Ensure numbers are 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -532,4 +535,7 @@ Only return JSON. Do not wrap in markdown \`\`\`json blocks. Ensure numbers are 
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});

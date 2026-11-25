@@ -53,6 +53,21 @@ export const MaterialIcon = ({ type, className = "w-8 h-8" }: { type: string, cl
     case 'wall_cladding_side_alt':
     case 'wall_cladding_end_main':
     case 'wall_cladding_end_alt':
+    case 'wall_cladding_gate':
+    case 'wall_cladding_gate_main':
+    case 'wall_cladding_gate_alt':
+    case 'wall_cladding_louver_bot':
+    case 'wall_cladding_louver_bot_main':
+    case 'wall_cladding_louver_bot_alt':
+    case 'wall_cladding_louver_top':
+    case 'wall_cladding_louver_top_main':
+    case 'wall_cladding_louver_top_alt':
+    case 'wall_cladding_window_bot':
+    case 'wall_cladding_window_bot_main':
+    case 'wall_cladding_window_bot_alt':
+    case 'wall_cladding_window_top':
+    case 'wall_cladding_window_top_main':
+    case 'wall_cladding_window_top_alt':
     case 'crimpedSheets':
       return (
         <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className={className}>
@@ -89,6 +104,13 @@ export const MaterialIcon = ({ type, className = "w-8 h-8" }: { type: string, cl
         </svg>
       );
     case 'profileGate':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className={className}>
+          <rect x="3" y="3" width="18" height="4" rx="1" stroke="currentColor" strokeWidth="2" />
+          <path d="M5 7V21M19 7V21" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          <path d="M5 11H19M5 15H19M5 19H19" stroke="currentColor" strokeWidth="1.8" />
+        </svg>
+      );
     case 'windows':
       return (
         <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className={className}>

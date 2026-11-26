@@ -8702,19 +8702,22 @@ function Building3DModel({
 
         if (isSingle) {
           const totRoofH = w * (specs.roofSlope / 100);
-          const rl = Math.sqrt(w * w + totRoofH * totRoofH);
           const angle = Math.atan(totRoofH / w);
+          // Inset truss chords 120mm inside ±w/2 (accounting for tilted chord thickness) so steel never pokes outside wall cladding
+          const trussInset = 0.12;
+          const trussTopLen = Math.max(0.4, ((w - 2 * trussInset) - chordSize * Math.sin(angle)) / Math.cos(angle));
+          const trussBotLen = Math.max(0.4, w - 2 * trussInset);
 
           structuralElements.push(
             <mesh receiveShadow key={`truss_top_${i}`} position={[0, h + totRoofH / 2 + 0.1, z]} rotation={[0, 0, angle]}>
-              <boxGeometry args={[rl, chordSize, chordSize]} />
+              <boxGeometry args={[trussTopLen, chordSize, chordSize]} />
               {rafterMaterial}
             </mesh>
           );
 
           structuralElements.push(
             <mesh receiveShadow key={`truss_bot_${i}`} position={[0, h + chordSize / 2, z]}>
-              <boxGeometry args={[w, chordSize, chordSize]} />
+              <boxGeometry args={[trussBotLen, chordSize, chordSize]} />
               {rafterMaterial}
             </mesh>
           );
@@ -8740,7 +8743,7 @@ function Building3DModel({
             }
 
             // Diagonal
-            const nextX = -w / 2 + (j + 1) * step;
+            const nextX = Math.min(w / 2 - trussInset - chordSize / 2, -w / 2 + (j + 1) * step);
             const y_top_next = getTopChordBottomY(nextX);
             const dx = nextX - x;
             const dy = y_top_next - y_bottom;
@@ -8755,8 +8758,8 @@ function Building3DModel({
             );
           }
 
-          // End Vertical
-          const xEnd = w / 2 - chordSize / 2;
+          // End Vertical (inset cleanly inside high-side wall cladding)
+          const xEnd = w / 2 - trussInset - chordSize / 2;
           const y_bottom_end = bottomChordTopY;
           const y_top_end = getTopChordBottomY(xEnd);
           const end_v_length = y_top_end - y_bottom_end;
@@ -9013,11 +9016,14 @@ function Building3DModel({
         }
       } else if (specs.roofType === 'Single Slope') {
         const totRoofH = w * (specs.roofSlope / 100);
-        const rl = Math.sqrt(w * w + totRoofH * totRoofH);
         const angle = Math.atan(totRoofH / w);
+        const rafterDepth = 0.4;
+        // Inset rafter ends 120mm inside ±w/2 (accounting for tilted beam depth sin(angle)) so primary steel terminates cleanly inside the exterior wall cladding
+        const wallInset = 0.12;
+        const safeRafterLen = Math.max(0.4, ((w - 2 * wallInset) - rafterDepth * Math.sin(angle)) / Math.cos(angle));
         structuralElements.push(
           <mesh receiveShadow key={`raf_${i}`} position={[0, h + totRoofH / 2 + 0.25, z]} rotation={[0, 0, angle]}>
-            <boxGeometry args={[rl + 0.2, 0.4, 0.2]} />
+            <boxGeometry args={[safeRafterLen, rafterDepth, 0.2]} />
             {rafterMaterial}
           </mesh>
         );
@@ -9063,17 +9069,20 @@ function Building3DModel({
          }
       } else {
         const roofH = (w / 2) * (specs.roofSlope / 100);
-        const rl = Math.sqrt((w / 2) * (w / 2) + roofH * roofH);
         const angle = Math.atan(roofH / (w / 2));
+        const rafterDepth = 0.4;
+        const outerX = Math.max(0.2, w / 2 - 0.12 - (rafterDepth / 2) * Math.sin(angle));
+        const safeHalfLen = outerX / Math.cos(angle);
+        const midY = h + 0.25 + (w / 2 - outerX / 2) * Math.tan(angle);
         structuralElements.push(
-          <mesh receiveShadow key={`rafL_${i}`} position={[-w / 4, h + roofH / 2 + 0.25, z]} rotation={[0, 0, angle]}>
-            <boxGeometry args={[rl, 0.4, 0.2]} />
+          <mesh receiveShadow key={`rafL_${i}`} position={[-outerX / 2, midY, z]} rotation={[0, 0, angle]}>
+            <boxGeometry args={[safeHalfLen, rafterDepth, 0.2]} />
             {rafterMaterial}
           </mesh>
         );
         structuralElements.push(
-          <mesh receiveShadow key={`rafR_${i}`} position={[w / 4, h + roofH / 2 + 0.25, z]} rotation={[0, 0, -angle]}>
-            <boxGeometry args={[rl, 0.4, 0.2]} />
+          <mesh receiveShadow key={`rafR_${i}`} position={[outerX / 2, midY, z]} rotation={[0, 0, -angle]}>
+            <boxGeometry args={[safeHalfLen, rafterDepth, 0.2]} />
             {rafterMaterial}
           </mesh>
         );
@@ -11532,8 +11541,8 @@ function IrregularShed3D({
       const pz = i === 0 ? rawZ + 0.14 : i === numBays ? rawZ - 0.14 : rawZ;
       const ivs = getPolygonXIntervalsAtZ(verts, pz);
       ivs.forEach(([rawXa, rawXb]) => {
-        const xa = rawXa + 0.10;
-        const xb = rawXb - 0.10;
+        const xa = rawXa + 0.14;
+        const xb = rawXb - 0.14;
         if (xb - xa < 0.3) return;
         if (specs.roofType === 'Single Slope') {
           list.push({ z: pz, x0: xa, x1: xb, y0: getIrregRafterY(xa), y1: getIrregRafterY(xb) });
@@ -19813,6 +19822,29 @@ export default function App() {
   const pcpOverridePrice = specs.materialOverrides?.['polySheets']?.price ?? specs.accessoryOverrides?.['polySheets']?.price;
   const pcpSheetUnitRate = (pcpOverridePrice !== undefined && pcpOverridePrice !== '') ? Number(pcpOverridePrice) : 1200;
 
+  const activeGateWForProposal = irregularBomData?.gateEdge
+    ? irregularBomData.gateEdge.gateWidth
+    : (rollingShutterLayout ? rollingShutterLayout.gateWidth : 0);
+  const rollingShutterCountForProposal = specs.hasWalls !== false && specs.hasProfileGate !== false ? 1 : 0;
+  const windowCountForProposal = specs.hasWalls !== false && specs.hasWindows !== false ? effWindowCount : 0;
+  const louverCountForProposal = specs.hasWalls !== false && specs.hasLouvers !== false ? effLouverCount : 0;
+  const rollingShutterCanopyCountForProposal =
+    specs.hasWalls !== false && specs.hasCrimpedSheets !== false && specs.hasProfileGate !== false && activeGateWForProposal > 0
+      ? 1
+      : 0;
+  const windowCanopyCountForProposal =
+    specs.hasWalls !== false && specs.hasCrimpedSheets !== false && specs.hasWindows !== false && effWindowCount > 0
+      ? effWindowCount
+      : 0;
+  const totalCanopyCountForProposal = rollingShutterCanopyCountForProposal + windowCanopyCountForProposal;
+  const turboVentCountForProposal = specs.hasRoof !== false && specs.hasTurboVents !== false ? effTurboVentCount : 0;
+  const pcpSheetCountForProposal = specs.hasRoof !== false && specs.hasPolySheets !== false ? effNumPolySheets : 0;
+  const downPipeCountForProposal = specs.hasRoof !== false && specs.hasDownPipes !== false
+    ? (irregularBomData
+        ? irregularBomData.totalDownpipeCount
+        : (specs.roofType === 'Single Slope' ? 1 : 2) * getDownpipeZPositions(specs.length).length)
+    : 0;
+
   const proposalComputedData: ProposalComputedData = {
     specs,
     dimensionUnit,
@@ -19835,6 +19867,15 @@ export default function App() {
     pcpSheetUnitRate,
     roofColorName,
     wallColorName,
+    rollingShutterCount: rollingShutterCountForProposal,
+    windowCount: windowCountForProposal,
+    louverCount: louverCountForProposal,
+    rollingShutterCanopyCount: rollingShutterCanopyCountForProposal,
+    windowCanopyCount: windowCanopyCountForProposal,
+    totalCanopyCount: totalCanopyCountForProposal,
+    turboVentCount: turboVentCountForProposal,
+    pcpSheetCount: pcpSheetCountForProposal,
+    downPipeCount: downPipeCountForProposal,
   };
 
   const annualComparativeData = useMemo(() => {
@@ -22712,10 +22753,12 @@ export default function App() {
                              </div>
                              <span>₹{Math.round(subTotal).toLocaleString('en-IN')}</span>
                           </div>
-                          <div className="flex justify-between text-slate-600 pt-1">
-                            <span>Target Civil Foundation ({proposalSettings.includeCivilInQuote ? 'Included' : 'Excluded from PEB Quote'})</span>
-                            <span>{proposalSettings.includeCivilInQuote ? `₹${Math.round(civilFoundationCost).toLocaleString('en-IN')}` : `₹${Math.round(civilFoundationCost).toLocaleString('en-IN')} (Est.)`}</span>
-                          </div>
+                          {proposalSettings.includeCivilInQuote && (
+                            <div className="flex justify-between text-slate-600 pt-1">
+                              <span>Civil Foundation (Included)</span>
+                              <span>₹{Math.round(civilFoundationCost).toLocaleString('en-IN')}</span>
+                            </div>
+                          )}
                           <div className="flex justify-between text-slate-600"><span>Estimated Logistics ({numberOfJourneys} journeys)</span> <span>₹{Math.round(logisticsCost).toLocaleString('en-IN')}</span></div>
                           <div className="flex justify-between text-slate-600 pb-1 border-b border-slate-100"><span>GST (18%)</span> <span>₹{Math.round(taxAmount).toLocaleString('en-IN')}</span></div>
                       </div>
@@ -22775,7 +22818,7 @@ export default function App() {
                       ...prev,
                       buildingQuantity: '01',
                       buildingUsage: 'FACTORY SHED',
-                      canopyCount: 1,
+                      canopyCount: null,
                       brickWallHeight: 'N/A',
                       endFramesType: 'Non expandable',
                     }));

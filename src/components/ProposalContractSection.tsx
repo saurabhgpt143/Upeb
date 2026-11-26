@@ -19,8 +19,7 @@ import {
   ProposalComputedData,
   UPEB_MG_PRESET,
   GR_INFRA_PRESET,
-  MATERIAL_DESIGN_SPECS,
-  WORK_SCHEDULE_ROWS,
+  buildActiveProposalContent,
 } from '../utils/proposalPdf';
 
 interface ProposalContractSectionProps {
@@ -41,11 +40,9 @@ export function ProposalContractSection({
   const [showEditor, setShowEditor] = useState(false);
   const [activeProposalTab, setActiveProposalTab] = useState<'commercial' | 'scope' | 'design' | 'payment' | 'terms'>('commercial');
 
-  const { specs } = data;
-  const widthFt = (specs.width * 3.28084).toFixed(1);
-  const lengthFt = (specs.length * 3.28084).toFixed(1);
-  const heightFt = (specs.eaveHeight * 3.28084).toFixed(1);
-  const slopeRatio = specs.roofSlope > 0 ? `1:${Math.round(100 / specs.roofSlope)}` : 'Flat';
+  const active = buildActiveProposalContent(settings, data);
+  const { flags } = active;
+
   const unitLabel = data.dimensionUnit === 'ft' ? 'SQFT' : 'SQM';
   const qtyDisplay = data.dimensionUnit === 'ft' ? Math.round(data.areaSqFt) : Math.round(data.areaSqM);
   const rateDisplay = qtyDisplay > 0 ? (data.supplyAmountBeforeGst / qtyDisplay).toFixed(1) : '0.0';
@@ -57,6 +54,9 @@ export function ProposalContractSection({
   const updateField = <K extends keyof ProposalSettings>(key: K, value: ProposalSettings[K]) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
   };
+
+  const showSheetingBrands = flags.hasRoof || flags.hasWalls || flags.hasAnyAccessories;
+  const showSteelBrands = flags.hasPrimary || flags.hasSecondary || flags.hasGirts;
 
   return (
     <div className="mt-8 pt-8 border-t border-slate-200 space-y-6">
@@ -88,7 +88,7 @@ export function ProposalContractSection({
               Proposal Client & Material Brand Specifications
             </h4>
             <p className="text-xs text-slate-500 mt-0.5">
-              Enter client details and preferred brands below — automatically synced to the Scope, Supply List, and 9-Page Proposal PDF.
+              Enter client details and preferred brands below — synced strictly with the active project items in the Proposal and PDF.
             </p>
           </div>
 
@@ -153,114 +153,128 @@ export function ProposalContractSection({
           </div>
         </div>
 
-        {/* Roofing, Cladding & Accessories Brands */}
-        <div className="pt-3 border-t border-slate-100">
-          <h5 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-3 flex items-center gap-1.5">
-            <Tag className="w-3.5 h-3.5 text-emerald-600" />
-            Roofing, Cladding & Accessories Brands
-          </h5>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-medium text-slate-600">Roofing Sheet Brand</label>
-              <input
-                type="text"
-                list="roofing-brands-list"
-                value={settings.roofingBrand}
-                onChange={(e) => updateField('roofingBrand', e.target.value)}
-                placeholder="e.g. JSW BGL AZ150 (0.50mm)"
-                className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-              />
-              <datalist id="roofing-brands-list">
-                <option value="JSW BGL AZ150 (0.50mm)" />
-                <option value="Tata BlueScope Durashine (0.50mm)" />
-                <option value="AM/NS India (0.50mm)" />
-                <option value="Jindal Sabrang (0.50mm)" />
-                <option value="Bhushan / Essar Galvalume (0.50mm)" />
-              </datalist>
-            </div>
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-medium text-slate-600">Cladding / Wall Sheet Brand</label>
-              <input
-                type="text"
-                list="cladding-brands-list"
-                value={settings.claddingBrand}
-                onChange={(e) => updateField('claddingBrand', e.target.value)}
-                placeholder="e.g. JSW (0.50mm)"
-                className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-              />
-              <datalist id="cladding-brands-list">
-                <option value="JSW (0.50mm)" />
-                <option value="Tata BlueScope (0.50mm)" />
-                <option value="AM/NS India (0.50mm)" />
-                <option value="Jindal Colouron+ (0.50mm)" />
-                <option value="Bhushan Steel (0.47mm)" />
-              </datalist>
-            </div>
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-medium text-slate-600">Accessories & Flashings Brand</label>
-              <input
-                type="text"
-                list="accessories-brands-list"
-                value={settings.accessoriesBrand}
-                onChange={(e) => updateField('accessoriesBrand', e.target.value)}
-                placeholder="e.g. JSW / M.G. Industries Standard"
-                className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-              />
-              <datalist id="accessories-brands-list">
-                <option value="JSW / M.G. Industries Standard" />
-                <option value="Tata BlueScope Accessories" />
-                <option value="Corroshield / Buildex Fasteners & JSW Trims" />
-                <option value="M.G. Industries Custom Fabricated" />
-              </datalist>
+        {/* Active Roofing, Cladding & Accessories Brands */}
+        {showSheetingBrands && (
+          <div className="pt-3 border-t border-slate-100">
+            <h5 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-3 flex items-center gap-1.5">
+              <Tag className="w-3.5 h-3.5 text-emerald-600" />
+              Active Sheeting & Accessories Brands
+            </h5>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {flags.hasRoof && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-medium text-slate-600">Roofing Sheet Brand</label>
+                  <input
+                    type="text"
+                    list="roofing-brands-list"
+                    value={settings.roofingBrand}
+                    onChange={(e) => updateField('roofingBrand', e.target.value)}
+                    placeholder="e.g. JSW BGL AZ150 (0.50mm)"
+                    className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                  <datalist id="roofing-brands-list">
+                    <option value="JSW BGL AZ150 (0.50mm)" />
+                    <option value="Tata BlueScope Durashine (0.50mm)" />
+                    <option value="AM/NS India (0.50mm)" />
+                    <option value="Jindal Sabrang (0.50mm)" />
+                    <option value="Bhushan / Essar Galvalume (0.50mm)" />
+                  </datalist>
+                </div>
+              )}
+              {flags.hasWalls && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-medium text-slate-600">Cladding / Wall Sheet Brand</label>
+                  <input
+                    type="text"
+                    list="cladding-brands-list"
+                    value={settings.claddingBrand}
+                    onChange={(e) => updateField('claddingBrand', e.target.value)}
+                    placeholder="e.g. JSW (0.50mm)"
+                    className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                  <datalist id="cladding-brands-list">
+                    <option value="JSW (0.50mm)" />
+                    <option value="Tata BlueScope (0.50mm)" />
+                    <option value="AM/NS India (0.50mm)" />
+                    <option value="Jindal Colouron+ (0.50mm)" />
+                    <option value="Bhushan Steel (0.47mm)" />
+                  </datalist>
+                </div>
+              )}
+              {flags.hasAnyAccessories && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-medium text-slate-600">Accessories & Flashings Brand</label>
+                  <input
+                    type="text"
+                    list="accessories-brands-list"
+                    value={settings.accessoriesBrand}
+                    onChange={(e) => updateField('accessoriesBrand', e.target.value)}
+                    placeholder="e.g. JSW / M.G. Industries Standard"
+                    className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                  <datalist id="accessories-brands-list">
+                    <option value="JSW / M.G. Industries Standard" />
+                    <option value="Tata BlueScope Accessories" />
+                    <option value="Corroshield / Buildex Fasteners & JSW Trims" />
+                    <option value="M.G. Industries Custom Fabricated" />
+                  </datalist>
+                </div>
+              )}
             </div>
           </div>
-        </div>
+        )}
 
-        {/* Pipe & Section Brands */}
-        <div className="pt-3 border-t border-slate-100">
-          <h5 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-3 flex items-center gap-1.5">
-            <Layers className="w-3.5 h-3.5 text-indigo-600" />
-            Pipe & Structural Section Brands
-          </h5>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-medium text-slate-600">Pipe Brand (MS Pipe / Tubular / Purlin)</label>
-              <input
-                type="text"
-                list="pipe-brands-list"
-                value={settings.pipeBrand}
-                onChange={(e) => updateField('pipeBrand', e.target.value)}
-                placeholder="e.g. APL Apollo / Surya / Jindal"
-                className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-              />
-              <datalist id="pipe-brands-list">
-                <option value="APL Apollo / Surya / Jindal" />
-                <option value="APL Apollo Structural Pipes" />
-                <option value="Tata Structura" />
-                <option value="Jindal Hisar / Surya Roshni" />
-                <option value="JSW GI Z-Purlin & APL Apollo" />
-              </datalist>
-            </div>
-            <div className="flex flex-col gap-1">
-              <label className="text-xs font-medium text-slate-600">Section Brand (Plates / Beams / Channels / Angles)</label>
-              <input
-                type="text"
-                list="section-brands-list"
-                value={settings.sectionBrand}
-                onChange={(e) => updateField('sectionBrand', e.target.value)}
-                placeholder="e.g. JSW / TATA / SAIL"
-                className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-              />
-              <datalist id="section-brands-list">
-                <option value="JSW / TATA / SAIL" />
-                <option value="SAIL / Jindal Panther" />
-                <option value="TATA Steel / JSW Steel" />
-                <option value="RINL Vizag Steel / SAIL" />
-                <option value="Raipur / Raigarh Rolling Mill (ISI)" />
-              </datalist>
+        {/* Active Pipe & Section Brands */}
+        {showSteelBrands && (
+          <div className="pt-3 border-t border-slate-100">
+            <h5 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-3 flex items-center gap-1.5">
+              <Layers className="w-3.5 h-3.5 text-indigo-600" />
+              Active Structural Steel Brands
+            </h5>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {(flags.hasSecondary || flags.hasGirts) && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-medium text-slate-600">Pipe Brand (MS Pipe / Tubular / Purlin)</label>
+                  <input
+                    type="text"
+                    list="pipe-brands-list"
+                    value={settings.pipeBrand}
+                    onChange={(e) => updateField('pipeBrand', e.target.value)}
+                    placeholder="e.g. APL Apollo / Surya / Jindal"
+                    className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                  <datalist id="pipe-brands-list">
+                    <option value="APL Apollo / Surya / Jindal" />
+                    <option value="APL Apollo Structural Pipes" />
+                    <option value="Tata Structura" />
+                    <option value="Jindal Hisar / Surya Roshni" />
+                    <option value="JSW GI Z-Purlin & APL Apollo" />
+                  </datalist>
+                </div>
+              )}
+              {flags.hasPrimary && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-medium text-slate-600">Section Brand (Plates / Beams / Channels / Angles)</label>
+                  <input
+                    type="text"
+                    list="section-brands-list"
+                    value={settings.sectionBrand}
+                    onChange={(e) => updateField('sectionBrand', e.target.value)}
+                    placeholder="e.g. JSW / TATA / SAIL"
+                    className="p-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                  <datalist id="section-brands-list">
+                    <option value="JSW / TATA / SAIL" />
+                    <option value="SAIL / Jindal Panther" />
+                    <option value="TATA Steel / JSW Steel" />
+                    <option value="RINL Vizag Steel / SAIL" />
+                    <option value="Raipur / Raigarh Rolling Mill (ISI)" />
+                  </datalist>
+                </div>
+              )}
             </div>
           </div>
-        </div>
+        )}
 
         {/* Scope Toggles */}
         <div className="pt-3 border-t border-slate-100 flex flex-wrap gap-5 text-xs">
@@ -337,8 +351,37 @@ export function ProposalContractSection({
                       <input type="text" value={settings.buildingUsage} onChange={(e) => updateField('buildingUsage', e.target.value)} className="w-full p-1.5 border border-slate-300 rounded" />
                     </div>
                     <div>
-                      <label className="text-slate-500 font-medium block mb-0.5">Canopy (nos)</label>
-                      <input type="number" min={0} value={settings.canopyCount} onChange={(e) => updateField('canopyCount', Math.max(0, Number(e.target.value)))} className="w-full p-1.5 border border-slate-300 rounded" />
+                      <div className="flex items-center justify-between mb-0.5">
+                        <label className="text-slate-500 font-medium">Canopy (nos)</label>
+                        {settings.canopyCount !== null && (
+                          <button
+                            type="button"
+                            onClick={() => updateField('canopyCount', null)}
+                            className="text-[10px] text-blue-600 hover:underline font-medium"
+                          >
+                            Auto ({active.autoCanopyCount})
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="number"
+                        min={0}
+                        value={active.effectiveCanopyCount}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          if (raw === '') {
+                            updateField('canopyCount', null);
+                          } else {
+                            updateField('canopyCount', Math.max(0, Number(raw)));
+                          }
+                        }}
+                        className="w-full p-1.5 border border-slate-300 rounded"
+                      />
+                      {active.canopyBreakdownShort && (
+                        <div className="text-[10px] text-slate-500 mt-0.5 leading-tight">
+                          Auto: {active.canopyBreakdownShort}
+                        </div>
+                      )}
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
@@ -485,32 +528,34 @@ export function ProposalContractSection({
               </thead>
               <tbody className="divide-y divide-slate-100 text-slate-700">
                 <tr>
-                  <td className="px-4 py-3 font-medium">
-                    A - Designing, Fabrication of Steel Structure & PCP sheets Along with the Transportation
-                  </td>
+                  <td className="px-4 py-3 font-medium">{active.commercialDescriptionA}</td>
                   <td className="px-4 py-3 text-right font-mono">{qtyDisplay.toLocaleString('en-IN')}</td>
                   <td className="px-4 py-3 text-center font-mono text-xs">{unitLabel}</td>
                   <td className="px-4 py-3 text-right font-mono">₹{rateDisplay}/-</td>
                   <td className="px-4 py-3 text-right font-semibold text-slate-900">{fmtINR(data.supplyAmountBeforeGst)}/-</td>
                 </tr>
-                <tr className="bg-slate-50/50">
-                  <td className="px-4 py-3 font-medium">B – Erection / sheeting</td>
-                  <td className="px-4 py-3 text-right font-mono">
-                    {settings.includeErectionInQuote ? Math.round(data.totalSteelWeightMT * 1000).toLocaleString('en-IN') : 'NA'}
-                  </td>
-                  <td className="px-4 py-3 text-center font-mono text-xs">KGS</td>
-                  <td className="px-4 py-3 text-right font-mono">
-                    {settings.includeErectionInQuote && data.totalSteelWeightMT > 0
-                      ? `₹${(data.erectionAmountBeforeGst / (data.totalSteelWeightMT * 1000)).toFixed(1)}/-`
-                      : '—'}
-                  </td>
-                  <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                    {settings.includeErectionInQuote ? `${fmtINR(data.erectionAmountBeforeGst)}/-` : 'NA'}
-                  </td>
-                </tr>
+                {settings.includeErectionInQuote && (
+                  <tr className="bg-slate-50/50">
+                    <td className="px-4 py-3 font-medium">B – Erection / sheeting</td>
+                    <td className="px-4 py-3 text-right font-mono">
+                      {Math.round(data.totalSteelWeightMT * 1000).toLocaleString('en-IN')}
+                    </td>
+                    <td className="px-4 py-3 text-center font-mono text-xs">KGS</td>
+                    <td className="px-4 py-3 text-right font-mono">
+                      {data.totalSteelWeightMT > 0
+                        ? `₹${(data.erectionAmountBeforeGst / (data.totalSteelWeightMT * 1000)).toFixed(1)}/-`
+                        : '—'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-semibold text-slate-900">
+                      {fmtINR(data.erectionAmountBeforeGst)}/-
+                    </td>
+                  </tr>
+                )}
                 {settings.includeCivilInQuote && (
                   <tr>
-                    <td className="px-4 py-3 font-medium">C – Civil Foundation Estimate</td>
+                    <td className="px-4 py-3 font-medium">
+                      {settings.includeErectionInQuote ? 'C' : 'B'} – Civil Foundation Estimate
+                    </td>
                     <td className="px-4 py-3 text-right font-mono">{qtyDisplay.toLocaleString('en-IN')}</td>
                     <td className="px-4 py-3 text-center font-mono text-xs">{unitLabel}</td>
                     <td className="px-4 py-3 text-right font-mono">
@@ -520,9 +565,7 @@ export function ProposalContractSection({
                   </tr>
                 )}
                 <tr className="bg-slate-100/70 font-semibold text-slate-800">
-                  <td colSpan={4} className="px-4 py-3">
-                    {settings.includeCivilInQuote ? 'Total (A + B + C)' : 'Total (A + B)'}
-                  </td>
+                  <td colSpan={4} className="px-4 py-3">{active.commercialTotalLabel}</td>
                   <td className="px-4 py-3 text-right font-mono">{fmtINR(data.totalBeforeGst)}/-</td>
                 </tr>
                 <tr className="bg-blue-50/60 font-bold text-slate-900">
@@ -533,13 +576,17 @@ export function ProposalContractSection({
             </table>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-1.5 text-slate-700">
-              <div className="font-bold text-slate-800 uppercase tracking-wider mb-1">Structural Notes</div>
-              <p className="font-semibold">• NOTE – The estimated weight of the structure is {data.totalSteelWeightMT.toFixed(1)} MT (metric ton)</p>
-              <p>• TURBO VENT – ₹{data.turboVentUnitRate.toLocaleString('en-IN')} EACH</p>
-              <p>• PCP SHEET – ₹{data.pcpSheetUnitRate.toLocaleString('en-IN')} EACH</p>
-            </div>
+          <div className={`grid grid-cols-1 ${active.structuralNotes.length > 0 ? 'md:grid-cols-2' : ''} gap-4 text-xs`}>
+            {active.structuralNotes.length > 0 && (
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-1.5 text-slate-700">
+                <div className="font-bold text-slate-800 uppercase tracking-wider mb-1">Project Notes</div>
+                {active.structuralNotes.map((note, i) => (
+                  <p key={i} className={i === 0 ? 'font-semibold' : ''}>
+                    • {note.replace(/Rs\.\s*/g, '₹')}
+                  </p>
+                ))}
+              </div>
+            )}
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-1.5 text-slate-700">
               <div className="font-bold text-slate-800 uppercase tracking-wider mb-1">Tax and Duties</div>
               <p>• Our Rates are Ex-site.</p>
@@ -559,21 +606,12 @@ export function ProposalContractSection({
               </div>
               <div className="divide-y divide-slate-100">
                 {[
-                  ['Client / Email', `${settings.clientName || 'Not specified'} (${settings.clientEmail || 'NA'})`],
-                  ['Quantity / Usage', `${settings.buildingQuantity} — ${settings.buildingUsage}`],
-                  ['Covered Area', `${Math.round(data.areaSqFt).toLocaleString('en-IN')} SQ.FT. (${Math.round(data.areaSqM).toLocaleString('en-IN')} SQ.M.)`],
-                  ['Frame Type', specs.frameType],
-                  ['Width × Length × Height', `${widthFt}ft × ${lengthFt}ft × ${heightFt}ft (${specs.width.toFixed(2)}m × ${specs.length.toFixed(2)}m × ${specs.eaveHeight.toFixed(2)}m)`],
-                  ['Brick Wall / End Frames', `${settings.brickWallHeight} / ${settings.endFramesType}`],
-                  ['Roof Slope', `${slopeRatio} (${specs.roofType})`],
-                  ['Bay Spacing', `${Math.max(1, data.numFrames - 1)} @ ${data.baySpacing.toFixed(3)}M c/c of steel line`],
-                  ['End Wall Bay Spacing', `${data.endBayCount} @ ${data.endBaySpacing.toFixed(3)}M c/c of steel line`],
-                  ['Pipe & Section Brands', `Pipes: ${settings.pipeBrand || 'Standard'} | Sections: ${settings.sectionBrand || 'Standard'}`],
-                  ['Roofing Brand', specs.hasRoof !== false ? `${settings.roofingBrand || '0.50mm JSW BGL'} (${specs.roofProfile || '6v'})` : 'N/A'],
-                  ['Cladding Brand', specs.hasWalls !== false ? `${settings.claddingBrand || '0.50mm JSW'} (${specs.wallProfile || '7v'})` : 'N/A'],
-                  ['Accessories Brand', settings.accessoriesBrand || 'Standard'],
-                  ['Canopy', settings.canopyCount > 0 ? `${settings.canopyCount} nos` : 'N/A'],
-                  ['Loadings', `DL: 20, LL: ${specs.snowLoad ? '100' : '75'} kg/m², Wind: ${specs.highWindVelocity ? '50' : '39'} m/sec`],
+                  ...(settings.clientName?.trim() || settings.clientEmail?.trim()
+                    ? [['Client / Email', `${settings.clientName || 'Valued Client'}${settings.clientEmail?.trim() ? ` (${settings.clientEmail.trim()})` : ''}`] as [string, string]]
+                    : []),
+                  ['Quantity / Usage', `${settings.buildingQuantity} — ${settings.buildingUsage}`] as [string, string],
+                  ['Covered Area', `${Math.round(data.areaSqFt).toLocaleString('en-IN')} SQ.FT. (${Math.round(data.areaSqM).toLocaleString('en-IN')} SQ.M.)`] as [string, string],
+                  ...active.scopeRows,
                 ].map(([lbl, val], idx) => (
                   <div key={idx} className="px-4 py-2 flex justify-between gap-4">
                     <span className="text-slate-500 font-medium shrink-0">{lbl}</span>
@@ -591,22 +629,28 @@ export function ProposalContractSection({
                 List of Supply Items
               </div>
               <div className="space-y-1.5 text-slate-700">
-                <div className="font-semibold text-slate-800">A - STRUCTURE</div>
-                <ul className="list-disc pl-4 space-y-1">
-                  <li>Portal frame & sections: {specs.hasPrimarySteel !== false ? `Built-up Plate / Section (${settings.sectionBrand || 'JSW / TATA / SAIL'}) - YST-350MPA (MIN)` : 'N/A'}</li>
-                  <li>Pipes, Roof, Side & Gable Girt: {specs.hasSecondarySteel !== false ? `MS Pipe / GI Z Purlin (${settings.pipeBrand || 'APL Apollo / Surya / Jindal'}) - YST-350 MPA` : 'N/A'}</li>
-                  <li>Wind braces: Rafter and tie level of beams and columns</li>
-                  <li>Foundation bolts (MS round black), Sag rods (MS round 12 dia), Fasteners (MS/HSFG nut-bolts)</li>
-                </ul>
-                <div className="font-semibold text-slate-800 pt-2">B - SHEETS AND ACCESSORIES</div>
-                <ul className="list-disc pl-4 space-y-1">
-                  <li>Sheets for roof: {specs.hasRoof !== false ? settings.roofingBrand || '0.50mm JSW BGL' : 'N/A'}</li>
-                  <li>Sides, Gable & Cladding: {specs.hasWalls !== false ? settings.claddingBrand || '0.50mm JSW' : 'N/A'}</li>
-                  <li>Accessories & Flashings Brand: {settings.accessoriesBrand || 'Standard'}</li>
-                  <li>Eave gutter with downpipe: {specs.hasGutters !== false ? 'Included' : 'N/A'}</li>
-                  <li>Self-threading screws, pop rivet & silicone sealant</li>
-                  <li>Colour coat scheme: Roof ({data.roofColorName}), Wall ({data.wallColorName})</li>
-                </ul>
+                {active.structureSupplyItems.length > 0 && (
+                  <>
+                    <div className="font-semibold text-slate-800">A - STRUCTURE</div>
+                    <ul className="list-disc pl-4 space-y-1">
+                      {active.structureSupplyItems.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+                {active.sheetAccessorySupplyItems.length > 0 && (
+                  <>
+                    <div className={`font-semibold text-slate-800 ${active.structureSupplyItems.length > 0 ? 'pt-2' : ''}`}>
+                      {active.structureSupplyItems.length > 0 ? 'B - SHEETS AND ACCESSORIES' : 'A - SHEETS AND ACCESSORIES'}
+                    </div>
+                    <ul className="list-disc pl-4 space-y-1">
+                      {active.sheetAccessorySupplyItems.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </>
+                )}
               </div>
             </div>
 
@@ -626,30 +670,36 @@ export function ProposalContractSection({
       {activeProposalTab === 'design' && (
         <div className="space-y-3">
           <p className="text-xs text-slate-600">
-            <strong>Design –</strong> The design, supply and fabrication of all the structural members will be made as per your approved drawings and specifications.
+            <strong>Design –</strong> The design, supply and fabrication of all included structural and sheeting components will be made as per your approved drawings and specifications.
           </p>
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <table className="w-full text-xs">
-              <thead className="bg-slate-100 text-slate-700 uppercase">
-                <tr>
-                  <th className="px-3 py-2.5 text-left w-14">S. No.</th>
-                  <th className="px-3 py-2.5 text-left">Materials</th>
-                  <th className="px-3 py-2.5 text-left">Specifications</th>
-                  <th className="px-3 py-2.5 text-left">Yield strength</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-slate-700">
-                {MATERIAL_DESIGN_SPECS.map((row) => (
-                  <tr key={row.sno}>
-                    <td className="px-3 py-2 font-mono">{row.sno}</td>
-                    <td className="px-3 py-2 font-medium text-slate-900">{row.material}</td>
-                    <td className="px-3 py-2">{row.spec}</td>
-                    <td className="px-3 py-2 font-mono font-semibold text-slate-800">{row.yield}</td>
+          {active.activeMaterialSpecs.length > 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-100 text-slate-700 uppercase">
+                  <tr>
+                    <th className="px-3 py-2.5 text-left w-14">S. No.</th>
+                    <th className="px-3 py-2.5 text-left">Materials</th>
+                    <th className="px-3 py-2.5 text-left">Specifications</th>
+                    <th className="px-3 py-2.5 text-left">Yield strength</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {active.activeMaterialSpecs.map((row) => (
+                    <tr key={row.sno}>
+                      <td className="px-3 py-2 font-mono">{row.sno}</td>
+                      <td className="px-3 py-2 font-medium text-slate-900">{row.material}</td>
+                      <td className="px-3 py-2">{row.spec}</td>
+                      <td className="px-3 py-2 font-mono font-semibold text-slate-800">{row.yield}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs text-slate-500">
+              No structural or sheeting materials are currently enabled in this project.
+            </div>
+          )}
         </div>
       )}
 
@@ -668,63 +718,59 @@ export function ProposalContractSection({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700">
-                  <tr>
-                    <td className="px-4 py-2.5">50% after dumping of pipe and other fabrication material (except sheet)</td>
-                    <td className="px-4 py-2.5 text-center text-xs font-medium">Day 1</td>
-                    <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">{fmtINR(supplyBaseForSched * 0.5)}/-</td>
-                  </tr>
-                  <tr className="bg-white">
-                    <td className="px-4 py-2.5">35% Payment before dispatch of truss</td>
-                    <td className="px-4 py-2.5 text-center text-xs font-medium">Day 20 to day 30</td>
-                    <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">{fmtINR(supplyBaseForSched * 0.35)}/-</td>
-                  </tr>
-                  <tr>
-                    <td className="px-4 py-2.5">Remaining 15% payment before dispatch of Sheet</td>
-                    <td className="px-4 py-2.5 text-center text-xs font-medium">Day 30 to day 40</td>
-                    <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">{fmtINR(supplyBaseForSched * 0.15)}/-</td>
-                  </tr>
+                  {active.supplyPaymentMilestones.map((m, idx) => (
+                    <tr key={idx} className={idx % 2 === 1 ? 'bg-white' : ''}>
+                      <td className="px-4 py-2.5">{m.desc}</td>
+                      <td className="px-4 py-2.5 text-center text-xs font-medium">{m.day}</td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">
+                        {fmtINR(supplyBaseForSched * m.ratio)}/-
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
           </div>
 
-          <div>
-            <h5 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2">B. Erection Payment Schedule (Includes 18% GST)</h5>
-            <div className="bg-slate-50 border border-slate-200 rounded-lg overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-slate-900 text-white uppercase text-xs">
-                  <tr>
-                    <th className="px-4 py-2.5 text-left font-medium">Description</th>
-                    <th className="px-4 py-2.5 text-center font-medium">Day</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Amount (includes 18% GST)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-slate-700">
-                  <tr>
-                    <td className="px-4 py-2.5">30% payment before the start of the Erection</td>
-                    <td className="px-4 py-2.5 text-center text-xs font-medium">Advance</td>
-                    <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">
-                      {settings.includeErectionInQuote ? `${fmtINR(data.erectionWithGst * 0.3)}/-` : 'NA'}
-                    </td>
-                  </tr>
-                  <tr className="bg-white">
-                    <td className="px-4 py-2.5">60% payment after completion of erection</td>
-                    <td className="px-4 py-2.5 text-center text-xs font-medium">Day 35</td>
-                    <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">
-                      {settings.includeErectionInQuote ? `${fmtINR(data.erectionWithGst * 0.6)}/-` : 'NA'}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td className="px-4 py-2.5">10% after completion of sheeting and Accessories</td>
-                    <td className="px-4 py-2.5 text-center text-xs font-medium">Day 45-50</td>
-                    <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">
-                      {settings.includeErectionInQuote ? `${fmtINR(data.erectionWithGst * 0.1)}/-` : 'NA'}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+          {settings.includeErectionInQuote && (
+            <div>
+              <h5 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2">B. Erection Payment Schedule (Includes 18% GST)</h5>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg overflow-hidden">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-900 text-white uppercase text-xs">
+                    <tr>
+                      <th className="px-4 py-2.5 text-left font-medium">Description</th>
+                      <th className="px-4 py-2.5 text-center font-medium">Day</th>
+                      <th className="px-4 py-2.5 text-right font-medium">Amount (includes 18% GST)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-700">
+                    <tr>
+                      <td className="px-4 py-2.5">30% payment before the start of the Erection</td>
+                      <td className="px-4 py-2.5 text-center text-xs font-medium">Advance</td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">
+                        {fmtINR(data.erectionWithGst * 0.3)}/-
+                      </td>
+                    </tr>
+                    <tr className="bg-white">
+                      <td className="px-4 py-2.5">60% payment after completion of erection</td>
+                      <td className="px-4 py-2.5 text-center text-xs font-medium">Day 35</td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">
+                        {fmtINR(data.erectionWithGst * 0.6)}/-
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-4 py-2.5">10% after completion of sheeting and Accessories</td>
+                      <td className="px-4 py-2.5 text-center text-xs font-medium">Day 45-50</td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">
+                        {fmtINR(data.erectionWithGst * 0.1)}/-
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
+          )}
 
           <div>
             <h5 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2 flex items-center gap-1.5">
@@ -741,7 +787,7 @@ export function ProposalContractSection({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700">
-                  {WORK_SCHEDULE_ROWS.map((row, idx) => (
+                  {active.activeWorkSchedule.map((row, idx) => (
                     <tr key={idx}>
                       <td className="px-4 py-2 font-medium">{row.activity}</td>
                       <td className="px-4 py-2 text-center font-mono">{row.start}</td>
@@ -764,14 +810,18 @@ export function ProposalContractSection({
               Terms and Conditions
             </h5>
             <p><strong className="text-slate-800">Confirmation of Order –</strong> The order is confirmed once we receive the 50% clean advance as mentioned in payment terms.</p>
-            <p><strong className="text-slate-800">Delivery Period –</strong> After receiving the 50% clean advance, purchase order is placed for procuring the materials required. The commencement of the structural dispatches is subject to civil works and so is the completion time. Payment is the essence of contract and any deviation from payment schedule will affect the timeline of works. It shall take up to 20 - 25 days for completion.</p>
-            <p><strong className="text-slate-800">Painting –</strong> The structure will have two coats of Direct to Metal (DTM) (BERGER INDUSTRIAL PAINTS) prior to dispatches.</p>
+            <p><strong className="text-slate-800">Delivery Period –</strong> After receiving the 50% clean advance, purchase order is placed for procuring the materials required. The commencement of dispatches is subject to civil works and so is the completion time. Payment is the essence of contract and any deviation from payment schedule will affect the timeline of works. It shall take up to 20 - 25 days for completion.</p>
+            {flags.hasAnySteel && (
+              <p><strong className="text-slate-800">Painting –</strong> The structure will have two coats of Direct to Metal (DTM) (BERGER INDUSTRIAL PAINTS) prior to dispatches.</p>
+            )}
             <p><strong className="text-slate-800">Validity –</strong> Our Rates are valid for 3 days & subject to our confirmation thereafter.</p>
             <p><strong className="text-slate-800">Force majeure –</strong> Standard force majeure condition will apply.</p>
             <p><strong className="text-slate-800">Price escalation –</strong> If there are any major changes (+/- 4%) in the price during the currency of works, there will be a revision in the supply prices.</p>
             <p><strong className="text-slate-800">Inspection –</strong> The finished goods will be inspected by your authorized representative at our works. Our responsibility regarding dimensional correctness shall be ceased after the inspection.</p>
             <p><strong className="text-slate-800">Facilities required –</strong> Nominal amenities such as workmen rest shelter with water / electricity at site on no-cost basis will be provided during full currency of work.</p>
-            <p><strong className="text-slate-800">Erection / sheeting –</strong> Erection and sheeting means lifting of the structures to their respective position, excluding any civil works such as foundation bolts grouting, flooring, etc.</p>
+            {settings.includeErectionInQuote && (
+              <p><strong className="text-slate-800">Erection / sheeting –</strong> Erection and sheeting means lifting of the structures to their respective position, excluding any civil works such as foundation bolts grouting, flooring, etc.</p>
+            )}
           </div>
 
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-3 text-xs">

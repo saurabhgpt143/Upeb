@@ -1896,10 +1896,13 @@ function PolycarbonateLouver({
     [resources, effLowerColor]
   );
 
-  // Fastening pitch positions matching wall cladding screw pitch (valley/pan centers along aligned corrugated profile)
+  // Fastening pitch positions matching exact wall cladding pitch centers (dead-center of corrugated valley pan)
   const claddingPitchPositions = useMemo(() => {
-    return getProfileCladdingScrewCenters(alignedPts, width, wallProfile);
-  }, [alignedPts, width, wallProfile]);
+    const rawCenters = getExactWallPitchCenterOffsets(width, wallProfile, xOffset);
+    return mirrorX
+      ? rawCenters.map((pt) => ({ x: width - pt.x, y: pt.y })).reverse()
+      : rawCenters;
+  }, [width, wallProfile, xOffset, mirrorX]);
 
   const baseExtrudeSettings = useMemo(() => ({
     depth: height, // 1680mm vertically spanning cleanly between top & bottom wall girts
@@ -3609,6 +3612,62 @@ function getProfileCrestCenters(pts: { x: number; y: number }[], wSheet: number)
     crests.push({ x: wSheet * 0.15, y: maxY || 0.03 }, { x: wSheet * 0.5, y: maxY || 0.03 }, { x: wSheet * 0.85, y: maxY || 0.03 });
   }
   return crests;
+}
+
+/**
+ * Computes exact geometric pitch-center (valley/pan center) local-X coordinates for a corrugated wall cladding sheet
+ * matching getWallProfilePointsOffset(wSheet, profileType, xOffset, isLast) to sub-millimeter precision:
+ * - 6v / 7v profiles (198mm pitch): exact center of the 25mm flat pan between adjacent main crests (rawX = 0.12181339 + k * 0.198, y = 0).
+ * - Standard sinusoidal profile (76mm pitch): exact sine trough (rawX = k * 0.076, y = 0).
+ * Global pitch parity keeps fastener rhythm uniform (2 pitches = 396mm / 4 waves = 304mm) across adjacent sheet seams.
+ */
+function getExactWallPitchCenterOffsets(
+  wSheet: number,
+  profileType: string,
+  xOffset: number,
+  stepMult?: number
+): { x: number; y: number }[] {
+  const is7v = profileType === '7v Profile';
+  const is6v = profileType === '6v Profile';
+  const isTrap = is7v || is6v;
+  const pitch = isTrap ? 0.198 : 0.076;
+  const step = stepMult ?? (isTrap ? 2 : 4);
+
+  let phase = xOffset % pitch;
+  if (phase < 0) phase += pitch;
+
+  // In getWallProfilePoints (6v/7v): drawShortW = 0.020 * (0.0181 / 0.0351) = 0.01031339, Peak 0 center = 0.02281339,
+  // Pan 0 dead-center (middle of 25mm center flat between the two minor stiffener ribs) = 0.02281339 + 0.099 = 0.12181339.
+  // In getWallProfilePoints (Standard): sin((x / 0.076) * 2π - π/2) = -1 (y = 0 valley center) at exact integer k * 0.076.
+  const baseValleyRaw = isTrap ? 0.12181339 : 0;
+  const edgeMargin = 0.018;
+  const results: { x: number; y: number }[] = [];
+
+  const kMin = Math.ceil((edgeMargin + phase - baseValleyRaw) / pitch);
+  const kMax = Math.floor((wSheet - edgeMargin + phase - baseValleyRaw) / pitch);
+  const globalSheetPitchBase = Math.round((xOffset - phase) / pitch);
+
+  for (let k = kMin; k <= kMax; k++) {
+    const globalPitchIdx = globalSheetPitchBase + k;
+    const mod = ((globalPitchIdx % step) + step) % step;
+    if (mod !== 0) continue;
+    const localX = baseValleyRaw + k * pitch - phase;
+    if (localX >= edgeMargin && localX <= wSheet - edgeMargin) {
+      results.push({ x: localX, y: 0 });
+    }
+  }
+
+  if (results.length === 0) {
+    for (let k = kMin; k <= kMax; k++) {
+      const localX = baseValleyRaw + k * pitch - phase;
+      if (localX >= edgeMargin && localX <= wSheet - edgeMargin) {
+        results.push({ x: localX, y: 0 });
+        break;
+      }
+    }
+  }
+
+  return results;
 }
 
 /**
@@ -9765,53 +9824,36 @@ function Building3DModel({
         const gateEndCoord = screwShutter ? screwShutter.gateEnd : 0;
         const gateH = screwShutter ? screwShutter.gateHeight : Math.min(3, h * 0.8);
         
-        // Left & Right Walls Valley-centered z coordinates
-        const is7vWall = specs.wallProfile === '7v Profile';
-        const is6vWall = specs.wallProfile === '6v Profile';
+        // Left & Right Walls: exact pitch-center z coordinates matching each wall's own sheet orientation & xOffset phase
+        const wallProfileStr = specs.wallProfile || '7v Profile';
+        const is7vWall = wallProfileStr === '7v Profile';
+        const is6vWall = wallProfileStr === '6v Profile';
         const wallEffWidth = is6vWall ? 0.99 : (is7vWall ? 1.188 : 1.0);
         const numZSheets = Math.ceil(l / wallEffWidth - 0.001);
 
-        const wallZPZEntries: { pz: number; sheetIdx: number }[] = [];
+        const leftWallZPZEntries: { pz: number; sheetIdx: number }[] = [];
+        const rightWallZPZEntries: { pz: number; sheetIdx: number }[] = [];
         for (let i = 0; i < numZSheets; i++) {
           const isLastSheet = i === numZSheets - 1;
-          let sheetStart = i * wallEffWidth;
-          let sheetW = wallEffWidth;
-          if (isLastSheet && numZSheets > 1) {
-            const pitch = (is6vWall || is7vWall) ? 0.198 : 0.076;
-            let m = 1;
-            let z_last = (numZSheets - 1) * wallEffWidth - m * pitch;
-            while (z_last > l - wallEffWidth + 0.001) {
-              m++;
-              z_last = (numZSheets - 1) * wallEffWidth - m * pitch;
+          const sheetStart = i * wallEffWidth;
+          const sheetW = isLastSheet ? l - (numZSheets - 1) * wallEffWidth : wallEffWidth;
+          const sheetEnd = sheetStart + sheetW;
+
+          // Left wall group: position z = sheetStart, rotation.y = -PI/2 (+localX -> +worldZ), xOffset = sheetStart
+          const leftCenters = getExactWallPitchCenterOffsets(sheetW, wallProfileStr, sheetStart);
+          for (const pt of leftCenters) {
+            const pz = sheetStart + pt.x;
+            if (pz >= 0 && pz <= l) {
+              leftWallZPZEntries.push({ pz, sheetIdx: i });
             }
-            m = Math.max(1, m - 1);
-            sheetStart = (numZSheets - 1) * wallEffWidth - m * pitch;
-            sheetW = l - sheetStart;
-          } else if (isLastSheet) {
-            sheetW = l;
-            sheetStart = 0;
           }
 
-          if (is6vWall || is7vWall) {
-            const numPeaks = is7vWall ? 7 : 6;
-            for (let k = 0; k < numPeaks - 1; k += 2) {
-              const x_valley = 0.022813 + k * 0.198 + 0.099;
-              if (x_valley > sheetW) break;
-              const pz = sheetStart + sheetW - x_valley;
-              if (pz >= 0 && pz <= l) {
-                wallZPZEntries.push({ pz, sheetIdx: i });
-              }
-            }
-          } else {
-            const wavePitch = 0.076;
-            const maxWaves = Math.floor(sheetW / wavePitch);
-            for (let k = 0; k < maxWaves; k += 4) {
-              const x_valley = (k + 1.5) * wavePitch;
-              if (x_valley > sheetW) break;
-              const pz = sheetStart + sheetW - x_valley;
-              if (pz >= 0 && pz <= l) {
-                wallZPZEntries.push({ pz, sheetIdx: i });
-              }
+          // Right wall group: position z = sheetEnd, rotation.y = +PI/2 (+localX -> -worldZ), xOffset = -sheetEnd
+          const rightCenters = getExactWallPitchCenterOffsets(sheetW, wallProfileStr, -sheetEnd);
+          for (const pt of rightCenters) {
+            const pz = sheetEnd - pt.x;
+            if (pz >= 0 && pz <= l) {
+              rightWallZPZEntries.push({ pz, sheetIdx: i });
             }
           }
         }
@@ -9825,7 +9867,7 @@ function Building3DModel({
         const cornerCoverW = 0.225; // Conceal wall fasteners cleanly behind 200mm corner flashing wings
         const gableSkirtCoverW = 0.24; // Conceal wall fasteners behind 250mm gable fascia skirt
 
-        for (const { pz, sheetIdx } of wallZPZEntries) {
+        for (const { pz, sheetIdx } of leftWallZPZEntries) {
           // Conceal wall fasteners falling inside vertical corner flashing sections
           if (hasCornerFlashW && (pz <= cornerCoverW || pz >= l - cornerCoverW)) continue;
 
@@ -9839,6 +9881,12 @@ function Building3DModel({
               }
             }
           }
+        }
+
+        for (const { pz, sheetIdx } of rightWallZPZEntries) {
+          // Conceal wall fasteners falling inside vertical corner flashing sections
+          if (hasCornerFlashW && (pz <= cornerCoverW || pz >= l - cornerCoverW)) continue;
+
           if (py <= rightWallH) {
             const isFinalGirtOfRightWall = p === Math.ceil(rightWallH / girtSpacing);
             const underSingleSlopeHighGable =
@@ -9853,48 +9901,19 @@ function Building3DModel({
           }
         }
         
-        // Front & Back wall valley-centered x values
+        // Front & Back Walls: exact pitch-center x coordinates matching xOffset = startX and +localX -> +worldX
         const wallXPXEntries: { px: number; sheetIdx: number }[] = [];
         const numXSheets = Math.ceil(w / wallEffWidth - 0.001);
         for (let i = 0; i < numXSheets; i++) {
           const isLastSheet = i === numXSheets - 1;
-          let sheetStart = -w/2 + i * wallEffWidth;
-          let sheetW = wallEffWidth;
-          if (isLastSheet && numXSheets > 1) {
-            const pitch = (is6vWall || is7vWall) ? 0.198 : 0.076;
-            let m = 1;
-            let x_last = -w/2 + (numXSheets - 1) * wallEffWidth - m * pitch;
-            while (x_last > w/2 - wallEffWidth + 0.001) {
-              m++;
-              x_last = -w/2 + (numXSheets - 1) * wallEffWidth - m * pitch;
-            }
-            m = Math.max(1, m - 1);
-            sheetStart = -w/2 + (numXSheets - 1) * wallEffWidth - m * pitch;
-            sheetW = w/2 - sheetStart;
-          } else if (isLastSheet) {
-            sheetW = w/2 - sheetStart;
-          }
+          const sheetStart = -w / 2 + i * wallEffWidth;
+          const sheetW = isLastSheet ? w - (numXSheets - 1) * wallEffWidth : wallEffWidth;
 
-          if (is6vWall || is7vWall) {
-            const numPeaks = is7vWall ? 7 : 6;
-            for (let k = 0; k < numPeaks - 1; k += 2) {
-              const x_valley = 0.022813 + k * 0.198 + 0.099;
-              if (x_valley > sheetW) break;
-              const px = sheetStart + sheetW - x_valley;
-              if (px >= -w/2 && px <= w/2) {
-                wallXPXEntries.push({ px, sheetIdx: i });
-              }
-            }
-          } else {
-            const wavePitch = 0.076;
-            const maxWaves = Math.floor(sheetW / wavePitch);
-            for (let k = 0; k < maxWaves; k += 4) {
-              const x_valley = (k + 1.5) * wavePitch;
-              if (x_valley > sheetW) break;
-              const px = sheetStart + sheetW - x_valley;
-              if (px >= -w/2 && px <= w/2) {
-                wallXPXEntries.push({ px, sheetIdx: i });
-              }
+          const endCenters = getExactWallPitchCenterOffsets(sheetW, wallProfileStr, sheetStart);
+          for (const pt of endCenters) {
+            const px = sheetStart + pt.x;
+            if (px >= -w / 2 && px <= w / 2) {
+              wallXPXEntries.push({ px, sheetIdx: i });
             }
           }
         }
@@ -11896,22 +11915,9 @@ function IrregularShed3D({
                 const colOpenings = edgeOpenings.filter((o) => o.colIdx === colIdx);
                 const isGateCol = !!(gateInfo && colIdx >= gateInfo.startCol && colIdx <= gateInfo.endCol);
 
-                // Collect color-matched SD screws along every girt on this column (concealed inside corner & gable flashing!)
+                // Collect color-matched SD screws along every girt on this column (dead-center in each corrugated pitch, concealed inside corner & gable flashing!)
                 if (specs.hasSDScrews !== false) {
-                  const screwOffsets: number[] = [];
-                  if (wallProfile === '6v Profile' || wallProfile === '7v Profile') {
-                    const numPeaks = wallProfile === '7v Profile' ? 7 : 6;
-                    for (let k = 0; k < numPeaks - 1; k += 2) {
-                      const xv = 0.022813 + k * 0.198 + 0.099;
-                      if (xv < colW - 0.02) screwOffsets.push(xv);
-                    }
-                  } else {
-                    const maxW = Math.floor(colW / pitchW);
-                    for (let k = 0; k < maxW; k += 4) {
-                      const xv = (k + 1.5) * pitchW;
-                      if (xv < colW - 0.02) screwOffsets.push(xv);
-                    }
-                  }
+                  const screwOffsets = getExactWallPitchCenterOffsets(colW, wallProfile, sStart).map((pt) => pt.x);
                   girtYs.forEach((py) => {
                     if (isGateCol && gateInfo && py <= gateInfo.gateHeight + 0.04) return;
                     if (colOpenings.some((o) => py >= o.yMin - 0.04 && py <= o.yMax + 0.04)) return;
